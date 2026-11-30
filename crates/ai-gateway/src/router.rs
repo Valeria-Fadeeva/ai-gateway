@@ -1,3 +1,8 @@
+// SPDX-FileCopyrightText: 2026 Valeria Fadeeva
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// This file is part of ai-gateway; the full license text is in the LICENSE
+// file and at <https://www.gnu.org/licenses/agpl-3.0.html>.
+
 //! Smart Router: прямая маршрутизация по имени модели + режим `auto`
 //! (эвристики + fallback-классификация лёгкой моделью).
 

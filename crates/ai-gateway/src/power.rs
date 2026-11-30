@@ -1,3 +1,8 @@
+// SPDX-FileCopyrightText: 2026 Valeria Fadeeva
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// This file is part of ai-gateway; the full license text is in the LICENSE
+// file and at <https://www.gnu.org/licenses/agpl-3.0.html>.
+
 //! Idle Power Manager: атомарный счётчик активных запросов по всем бэкендам;
 //! простой дольше `idle_timeout_sec` без интерактивных сессий → Suspend
 //! (login1 `Suspend(false)`, fallback — `systemctl suspend`).

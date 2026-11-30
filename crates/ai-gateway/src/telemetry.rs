@@ -1,3 +1,8 @@
+// SPDX-FileCopyrightText: 2026 Valeria Fadeeva
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// This file is part of ai-gateway; the full license text is in the LICENSE
+// file and at <https://www.gnu.org/licenses/agpl-3.0.html>.
+
 //! Асинхронная телеметрия: SQLite (WAL) + фоновый воркер записи через `mpsc`,
 //! экспорт чистых диалогов в JSONL для датасетов QLoRA/DPO.
 //!

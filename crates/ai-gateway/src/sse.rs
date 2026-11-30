@@ -1,3 +1,8 @@
+// SPDX-FileCopyrightText: 2026 Valeria Fadeeva
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// This file is part of ai-gateway; the full license text is in the LICENSE
+// file and at <https://www.gnu.org/licenses/agpl-3.0.html>.
+
 //! Потоковый разбор ответа бэкенда: инкрементное UTF-8-декодирование сетевых
 //! кусков (`Utf8Stream`) и извлечение текста ассистента из SSE-кадров
 //! (`choices[0].delta.content`) — `dialog_trajectories.response_text` по контракту

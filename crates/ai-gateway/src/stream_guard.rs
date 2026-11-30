@@ -1,3 +1,8 @@
+// SPDX-FileCopyrightText: 2026 Valeria Fadeeva
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// This file is part of ai-gateway; the full license text is in the LICENSE
+// file and at <https://www.gnu.org/licenses/agpl-3.0.html>.
+
 //! Stream Guard: потоковый анализ SSE в скользящем окне 200 символов.
 //! Детекция деградации инференса (NaN-токены, символьные полосы, зацикливание
 //! n-грамм, взрыв битого UTF-8) — обрыв стрима до того, как мусор попадёт клиенту.

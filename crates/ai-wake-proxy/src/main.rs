@@ -1,3 +1,8 @@
+// SPDX-FileCopyrightText: 2026 Valeria Fadeeva
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// This file is part of ai-wake-proxy; the full license text is in the LICENSE
+// file and at <https://www.gnu.org/licenses/agpl-3.0.html>.
+
 //! `ai-wake-proxy` — минимальный прозрачный TCP-прокси с Wake-on-LAN для
 //! внешнего узла 24/7 (роутер/второй ПК). Никаких тяжёлых зависимостей.
 //!
