@@ -1,0 +1,18 @@
+[Unit]
+Description=AI Gateway: единая точка входа OpenAI-compatible API для llama.cpp-кластера
+Documentation=file:///development/projects/ai-gateway/config.example.toml
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/development/projects/ai-gateway
+ExecStart=/development/projects/ai-gateway/target/release/ai-gateway --config /development/projects/ai-gateway/config.toml
+Restart=on-failure
+RestartSec=3
+
+# Зонды состояния для внешних клиентов и «второго пилота» (AGENTS.md §4).
+NoNewPrivileges=false
+
+[Install]
+WantedBy=default.target

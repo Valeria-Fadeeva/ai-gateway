@@ -1,0 +1,17 @@
+[Unit]
+Description=AI Wake-Proxy: Wake-on-LAN и удержание HTTP-соединений до пробуждения LLM-сервера
+Documentation=file:///development/projects/ai-gateway/config.example.toml
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Внешний узел 24/7 (роутер/второй ПК): бинарник и конфиг копируются сюда,
+# секция [wake] общего config.toml задаёт host гейтвея и MAC-адрес.
+WorkingDirectory=/opt/ai-wake-proxy
+ExecStart=/opt/ai-wake-proxy/ai-wake-proxy --config /opt/ai-wake-proxy/config.toml
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

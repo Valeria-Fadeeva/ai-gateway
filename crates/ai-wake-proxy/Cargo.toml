@@ -1,0 +1,11 @@
+[package]
+name = "ai-wake-proxy"
+description = "Minimal transparent TCP/HTTP proxy with Wake-on-LAN for an external 24/7 node (router or second PC)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "time", "io-util", "macros"] }
+toml = "1.2.3"

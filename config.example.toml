@@ -1,0 +1,58 @@
+# Пример конфига `ai-gateway` и `ai-wake-proxy` (общий config.toml, AGPL-3.0-or-later).
+# Хост, порт и эндпоинты — отдельные поля.
+
+[gateway]
+host = "127.0.0.1"
+port = 11440
+db_path = "db/gateway.db"
+# Unix-socket Docker-демона: аудит контейнеров-клиентов (имя+образ по IP).
+docker_socket = "/var/run/docker.sock"
+# Аварийные уведомления при обрыве стрима Stream Guard'ом.
+notify_on_abort = true
+webhook_url = "http://127.0.0.1:8085/api/notify"
+
+# Один блок [[backends]] на экземпляр llama-server, запускаемый через systemd.
+[[backends]]
+name = "gemma-light"
+host = "127.0.0.1"
+port = 11441
+systemd_unit = "llama-small.service"
+models_hint = ["Gemma-4-26B-A4B"]
+probe_timeout_ms = 300
+
+[[backends]]
+name = "qwen-flash"
+host = "127.0.0.1"
+port = 11442
+systemd_unit = "llama-server.service"
+models_hint = ["Qwen3.8-Flash-Next"]
+probe_timeout_ms = 300
+
+[router]
+# Ветки `auto`: лёгкая модель для быстрых запросов, тяжёлая для сложных.
+fast_model = "gemma 4 26b"
+heavy_model = "qwen 3.8 flash next"
+# Fallback-классификатор (max_tokens: 1, ответ FAST/HEAVY).
+classifier_model = "gemma 4 26b"
+classify_timeout_sec = 10
+
+[power]
+# Простой без запросов дольше этого времени (сек) и без интерактивных сессий → Suspend.
+idle_timeout_sec = 900
+suspend_enabled = true
+
+# Секцию [wake] читает ai-wake-proxy на внешнем узле 24/7;
+# гейтвей разбирает её только для валидации.
+[wake]
+mac = "aa:bb:cc:dd:ee:ff"
+gateway_host = "192.168.1.20"
+gateway_port = 11440
+health_endpoint = "/health"
+wake_timeout_sec = 120
+health_probe_timeout_ms = 300
+wake_poll_interval_ms = 500
+broadcast_host = "255.255.255.255"
+wake_port = 9
+listen_host = "0.0.0.0"
+# На внешнем узле прокси — та же точка входа для клиентов, что у гейтвея.
+listen_port = 11440
