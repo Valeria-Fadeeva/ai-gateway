@@ -1,0 +1,67 @@
+# Maintainer: Valeria Fadeeva <valeria.fadeeva.me+melawy@gmail.com>
+pkgname=ai-gateway
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="OpenAI-compatible inference gateway, trust-tier firewall, stream guard and WoL wake-proxy"
+arch=('x86_64')
+url="https://melawy.ru"
+license=('AGPL-3.0-or-later')
+depends=('gcc-libs' 'glibc' 'sqlite' 'systemd-libs' 'polkit')
+makedepends=('cargo' 'rust')
+optdepends=(
+    'llama.cpp: local GGUF inference server backend'
+    'docker: container audit support via docker.sock'
+    'libnotify: desktop notifications on Stream Guard abort'
+)
+backup=('etc/ai-gateway/config.toml')
+source=(
+    "ai-gateway.sysusers"
+    "ai-gateway.tmpfiles"
+    "50-ai-gateway-suspend.rules"
+)
+sha256sums=('SKIP' 'SKIP' 'SKIP')
+
+prepare() {
+    cd "$startdir/.."
+    export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')" || cargo fetch
+}
+
+build() {
+    cd "$startdir/.."
+    export RUSTFLAGS="-C target-cpu=native"
+    export CARGO_TARGET_DIR=target
+    cargo build --workspace --release --frozen || cargo build --workspace --release
+}
+
+check() {
+    cd "$startdir/.."
+    export CARGO_TARGET_DIR=target
+    cargo test --workspace --release --frozen || cargo test --workspace --release
+}
+
+package() {
+    cd "$startdir/.."
+
+    # 1. Бинарники и конфигурация
+    install -Dm755 "target/release/ai-gateway" "${pkgdir}/usr/bin/ai-gateway"
+    install -Dm755 "target/release/ai-wake-proxy" "${pkgdir}/usr/bin/ai-wake-proxy"
+    install -Dm644 "config.example.toml" "${pkgdir}/etc/${pkgname}/config.toml"
+
+    # 2. Systemd юнит и правило polkit для авто-сна
+    install -Dm644 "systemd/ai-gateway.service" \
+        "${pkgdir}/usr/lib/systemd/system/ai-gateway.service"
+    install -Dm644 "${srcdir}/50-ai-gateway-suspend.rules" \
+        "${pkgdir}/usr/share/polkit-1/rules.d/50-ai-gateway-suspend.rules"
+
+    # 3. Системный пользователь (sysusers.d) и директория Btrfs +C (tmpfiles.d)
+    install -Dm644 "${srcdir}/ai-gateway.sysusers" \
+        "${pkgdir}/usr/lib/sysusers.d/ai-gateway.conf"
+    install -Dm644 "${srcdir}/ai-gateway.tmpfiles" \
+        "${pkgdir}/usr/lib/tmpfiles.d/ai-gateway.conf"
+
+    # 4. Лицензия AGPL-3.0-or-later и двуязычная документация
+    install -Dm644 "LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+    install -Dm644 "README.md" "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+    install -Dm644 "README.ru.md" "${pkgdir}/usr/share/doc/${pkgname}/README.ru.md"
+}

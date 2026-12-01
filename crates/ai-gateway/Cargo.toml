@@ -1,13 +1,10 @@
 [package]
+authors = ["Valeria Fadeeva <valeria.fadeeva.me+melawy@gmail.com>"]
 name = "ai-gateway"
 description = "OpenAI-compatible entry point (port 11440) for local llama-server cluster: discovery, fuzzy routing, audit, stream guard, telemetry, idle power"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-
-[lints.cargo]
-# zbus добавлен заранее по стеку AGENTS.md (logind/Suspend подключаются в фазе 4).
-unused_dependencies = "allow"
 
 [dependencies]
 axum = "0.8.9"
@@ -15,7 +12,10 @@ axum-core = "0.5.6"
 chrono = "0.4.45"
 clap = { version = "4.6.10", features = ["derive"] }
 futures-util = "0.3.34"
-reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream"] }
+reqwest = { version = "0.13.5", default-features = false, features = [
+    "json",
+    "stream",
+] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sqlx = { version = "0.9.1", features = ["runtime-tokio", "sqlite", "macros"] }
@@ -23,5 +23,6 @@ tokio = { version = "1.54.1", features = ["full"] }
 toml = "1.2.3"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+unicode-normalization = "0.1.26"
 uuid = { version = "1.29.3", features = ["v4"] }
 zbus = "6.5.0"

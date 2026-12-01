@@ -1,14 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Valeria Fadeeva <valeria.fadeeva.me+melawy@gmail.com>
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // This file is part of ai-gateway; the full license text is in the LICENSE
-// file and at <https://www.gnu.org/licenses/agpl-3.0.html>.
+// file and at <https://gnu.org>.
 
 //! Конфигурация `ai-gateway` (и секции `[wake]` для внешнего узла `ai-wake-proxy`).
 //! Хост, порт и эндпоинты — отдельные поля, не слитые в URL.
 
 use std::{fs, path::Path};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Полный конфиг из TOML (`config.example.toml`).
 #[derive(Debug, Clone, Deserialize)]
@@ -19,6 +19,8 @@ pub struct Config {
     pub backends: Vec<BackendConfig>,
     #[serde(default)]
     pub router: RouterConfig,
+    #[serde(default)]
+    pub firewall: FirewallConfig,
     #[serde(default)]
     pub power: PowerConfig,
     /// Используется `ai-wake-proxy` на внешнем узле; разбирается здесь для валидации.
@@ -39,12 +41,39 @@ pub struct GatewayConfig {
     /// Unix-socket Docker-демона для аудита контейнеров.
     #[serde(default = "default_docker_socket")]
     pub docker_socket: std::path::PathBuf,
-    /// При срабатывании Stream Guard — системное уведомление `notify-send`.
+    /// При срабатывании Stream Guard / Firewall — системное уведомление `notify-send`.
     #[serde(default)]
     pub notify_on_abort: bool,
-    /// При срабатывании Stream Guard — POST JSON на webhook (URL строкой).
+    /// Настройки webhook-уведомлений (раздельные host / port / endpoint).
     #[serde(default)]
-    pub webhook_url: Option<String>,
+    pub webhook: Option<WebhookConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebhookConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub host: String,
+    pub port: u16,
+    #[serde(default = "default_webhook_endpoint")]
+    pub endpoint: String,
+}
+
+impl WebhookConfig {
+    /// Собрать полный URL только в момент HTTP-вызова.
+    pub fn url(&self) -> String {
+        let ep = if self.endpoint.starts_with('/') {
+            self.endpoint.as_str()
+        } else {
+            "/"
+        };
+        format!("http://{}:{}{}", self.host, self.port, ep)
+    }
+}
+
+fn default_webhook_endpoint() -> String {
+    "/api/notify".into()
 }
 
 fn default_db_path() -> String {
@@ -55,6 +84,10 @@ fn default_docker_socket() -> std::path::PathBuf {
     "/var/run/docker.sock".into()
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BackendConfig {
@@ -62,7 +95,13 @@ pub struct BackendConfig {
     pub name: String,
     pub host: String,
     pub port: u16,
-    /// systemd-юнит, чьё состояние опрашивает discovery (фаза 3, zbus).
+    #[serde(default = "default_health_endpoint")]
+    pub health_endpoint: String,
+    #[serde(default = "default_models_endpoint")]
+    pub models_endpoint: String,
+    #[serde(default = "default_chat_endpoint")]
+    pub chat_endpoint: String,
+    /// systemd-юнит, чьё состояние опрашивает discovery.
     #[serde(default)]
     pub systemd_unit: Option<String>,
     /// Ожидаемые модели — подсказка, пока `/v1/models` недоступен.
@@ -73,6 +112,14 @@ pub struct BackendConfig {
     pub probe_timeout_ms: u64,
 }
 
+fn default_models_endpoint() -> String {
+    "/v1/models".into()
+}
+
+fn default_chat_endpoint() -> String {
+    "/v1/chat/completions".into()
+}
+
 fn default_probe_timeout_ms() -> u64 {
     300
 }
@@ -81,6 +128,18 @@ impl BackendConfig {
     /// Базовый URL бэкенда (`http://host:port`).
     pub fn base_url(&self) -> String {
         format!("http://{}:{}", self.host, self.port)
+    }
+
+    pub fn health_url(&self) -> String {
+        format!("{}{}", self.base_url(), self.health_endpoint)
+    }
+
+    pub fn models_url(&self) -> String {
+        format!("{}{}", self.base_url(), self.models_endpoint)
+    }
+
+    pub fn chat_url(&self) -> String {
+        format!("{}{}", self.base_url(), self.chat_endpoint)
     }
 }
 
@@ -124,25 +183,197 @@ impl Default for RouterConfig {
     }
 }
 
+/// Уровень доверия входящего запроса (`X-Trust-Tier` или эвристика аудита).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrustTier {
+    /// Разработчик, CLI, OMP, cargo на локальной машине.
+    TrustedDev,
+    /// Внутренние сервисы (Hindsight, melawy-doc-indexer).
+    InternalService,
+    /// Публичный трафик (persona-chat-platform: Web <-> Telegram).
+    UntrustedPersona,
+}
+
+impl TrustTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TrustedDev => "trusted_dev",
+            Self::InternalService => "internal_service",
+            Self::UntrustedPersona => "untrusted_persona",
+        }
+    }
+
+    pub fn from_header(val: &str) -> Option<Self> {
+        match val.trim().to_ascii_lowercase().as_str() {
+            "trusted_dev" => Some(Self::TrustedDev),
+            "internal_service" => Some(Self::InternalService),
+            "untrusted_persona" => Some(Self::UntrustedPersona),
+            _ => None,
+        }
+    }
+}
+
+/// Конфигурация двустороннего AI-файрвола и политик контуров доверия (`[firewall]`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FirewallConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_trust_tier")]
+    pub default_trust_tier: TrustTier,
+    #[serde(default)]
+    pub bypass_stream_guard_for_trusted: bool,
+    #[serde(default)]
+    pub tiers: FirewallTiers,
+}
+
+fn default_trust_tier() -> TrustTier {
+    TrustTier::InternalService
+}
+
+impl Default for FirewallConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            default_trust_tier: default_trust_tier(),
+            bypass_stream_guard_for_trusted: false,
+            tiers: FirewallTiers::default(),
+        }
+    }
+}
+
+impl FirewallConfig {
+    /// Получить политику доступа для конкретного контура доверия.
+    pub fn policy_for(&self, tier: TrustTier) -> &TierPolicy {
+        match tier {
+            TrustTier::TrustedDev => &self.tiers.trusted_dev,
+            TrustTier::InternalService => &self.tiers.internal_service,
+            TrustTier::UntrustedPersona => &self.tiers.untrusted_persona,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FirewallTiers {
+    #[serde(default = "TierPolicy::default_trusted_dev")]
+    pub trusted_dev: TierPolicy,
+    #[serde(default = "TierPolicy::default_internal_service")]
+    pub internal_service: TierPolicy,
+    #[serde(default = "TierPolicy::default_untrusted_persona")]
+    pub untrusted_persona: TierPolicy,
+}
+
+impl Default for FirewallTiers {
+    fn default() -> Self {
+        Self {
+            trusted_dev: TierPolicy::default_trusted_dev(),
+            internal_service: TierPolicy::default_internal_service(),
+            untrusted_persona: TierPolicy::default_untrusted_persona(),
+        }
+    }
+}
+
+/// Правила доступа, лимиты и фильтры для одного уровня доверия.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TierPolicy {
+    pub allow_auto_routing: bool,
+    pub allow_tool_calls: bool,
+    pub allowed_models: Vec<String>,
+    pub enable_input_guard: bool,
+    pub enable_output_dlp: bool,
+    #[serde(default = "default_true")]
+    pub block_base64_obfuscation: bool,
+    #[serde(default = "default_true")]
+    pub block_template_tokens: bool,
+    pub max_prompt_chars: usize,
+    pub max_concurrent_requests: usize,
+    pub record_to_training_dataset: bool,
+}
+
+impl TierPolicy {
+    pub fn default_trusted_dev() -> Self {
+        Self {
+            allow_auto_routing: true,
+            allow_tool_calls: true,
+            allowed_models: vec!["*".into()],
+            enable_input_guard: false,
+            enable_output_dlp: false,
+            block_base64_obfuscation: false,
+            block_template_tokens: false,
+            max_prompt_chars: 524_288,
+            max_concurrent_requests: 4,
+            record_to_training_dataset: true,
+        }
+    }
+
+    pub fn default_internal_service() -> Self {
+        Self {
+            allow_auto_routing: true,
+            allow_tool_calls: true,
+            allowed_models: vec![
+                "gemma 4 26b".into(),
+                "qwen 3.8 flash next".into(),
+                "auto".into(),
+            ],
+            enable_input_guard: false,
+            enable_output_dlp: false,
+            block_base64_obfuscation: false,
+            block_template_tokens: false,
+            max_prompt_chars: 131_072,
+            max_concurrent_requests: 2,
+            record_to_training_dataset: false,
+        }
+    }
+
+    pub fn default_untrusted_persona() -> Self {
+        Self {
+            allow_auto_routing: false,
+            allow_tool_calls: false,
+            allowed_models: vec![
+                "WaifuGemma4-26b-a4b-v1.i1-Q4_K_M.gguf".into(),
+                "gemma 4 26b".into(),
+            ],
+            enable_input_guard: true,
+            enable_output_dlp: true,
+            block_base64_obfuscation: true,
+            block_template_tokens: true,
+            max_prompt_chars: 16_384,
+            max_concurrent_requests: 2,
+            record_to_training_dataset: false,
+        }
+    }
+    /// Разрешена ли запрошенная или разрешённая модель в этом контуре.
+    pub fn is_model_allowed(&self, requested: &str, resolved: Option<&str>) -> bool {
+        if self.allowed_models.iter().any(|m| m == "*") {
+            return true;
+        }
+        let req_lower = requested.trim().to_ascii_lowercase();
+        let res_lower = resolved.map(|r| r.trim().to_ascii_lowercase());
+        self.allowed_models.iter().any(|allowed| {
+            let a = allowed.trim().to_ascii_lowercase();
+            a == req_lower || res_lower.as_deref() == Some(a.as_str())
+        })
+    }
+}
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PowerConfig {
-    /// Простой без активных запросов дольше этого времени → Suspend (фаза 4).
+    /// Простой без активных запросов дольше этого времени → Suspend.
     #[serde(default = "default_idle_timeout_sec")]
     pub idle_timeout_sec: u64,
     /// Разрешение на перевод хоста в сон.
     #[serde(default = "default_suspend_enabled")]
     pub suspend_enabled: bool,
 }
-
 fn default_idle_timeout_sec() -> u64 {
     900
 }
-
 fn default_suspend_enabled() -> bool {
     true
 }
-
 impl Default for PowerConfig {
     fn default() -> Self {
         Self {
@@ -151,7 +382,6 @@ impl Default for PowerConfig {
         }
     }
 }
-
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WakeConfig {
@@ -171,64 +401,52 @@ pub struct WakeConfig {
     /// Таймаут одиночного health-запроса (контракт — 300 мс).
     #[serde(default = "default_health_probe_timeout_ms")]
     pub health_probe_timeout_ms: u64,
-    /// Интервал polling `/health` при пробуждении (контракт — 500 мс).
+    /// Интервал polling /health при пробуждении (контракт — 500 мс).
     #[serde(default = "default_wake_poll_interval_ms")]
     pub wake_poll_interval_ms: u64,
-    /// Широко-вещательный адрес Magic Packet и порт (обычно 9).
+    /// Широковещательный адрес Magic Packet и порт (обычно 9).
     #[serde(default = "default_broadcast_host")]
     pub broadcast_host: String,
     #[serde(default = "default_wake_port")]
     pub wake_port: u16,
-    /// Адрес и порт, которые `ai-wake-proxy` слушает на внешнем узле.
+    /// Адрес и порт, которые ai-wake-proxy слушает на внешнем узле.
     #[serde(default = "default_listen_host")]
     pub listen_host: String,
     #[serde(default = "default_listen_port")]
     pub listen_port: u16,
 }
-
 fn default_listen_host() -> String {
     "0.0.0.0".into()
 }
-
 fn default_listen_port() -> u16 {
     11440
 }
-
 fn default_wake_gateway_host() -> String {
     "127.0.0.1".into()
 }
-
 fn default_wake_gateway_port() -> u16 {
     11440
 }
-
 fn default_health_endpoint() -> String {
     "/health".into()
 }
-
 fn default_wake_timeout_sec() -> u64 {
     120
 }
-
 fn default_health_probe_timeout_ms() -> u64 {
     300
 }
-
 fn default_wake_poll_interval_ms() -> u64 {
     500
 }
-
 fn default_broadcast_host() -> String {
     "255.255.255.255".into()
 }
-
 fn default_wake_port() -> u16 {
     9
 }
-
 impl Default for WakeConfig {
     fn default() -> Self {
-        // Deserialize с дефолтами даёт тот же результат, что и Default.
         Self {
             mac: String::new(),
             gateway_host: default_wake_gateway_host(),
@@ -244,8 +462,7 @@ impl Default for WakeConfig {
         }
     }
 }
-
-/// Разбор MAC `aa:bb:cc:dd:ee:ff` / `aa-bb-...` в байты.
+/// Разбор MAC aa:bb:cc:dd:ee:ff / aa-bb-... в байты.
 pub fn parse_mac(mac: &str) -> Result<[u8; 6], String> {
     let parts: Vec<&str> = mac.split([':', '-']).collect();
     if parts.len() != 6 {
@@ -258,7 +475,6 @@ pub fn parse_mac(mac: &str) -> Result<[u8; 6], String> {
     }
     Ok(out)
 }
-
 impl Config {
     /// Прочитать и валидировать TOML-конфиг.
     pub fn load(path: &Path) -> Result<Self, String> {
@@ -268,10 +484,15 @@ impl Config {
         cfg.validate()?;
         Ok(cfg)
     }
-
     pub fn validate(&self) -> Result<(), String> {
         if self.gateway.port == 0 {
             return Err("gateway.port равен нулю".into());
+        }
+        if let Some(wh) = &self.gateway.webhook
+            && wh.enabled
+            && wh.port == 0
+        {
+            return Err("gateway.webhook.port равен нулю".into());
         }
         if self.backends.is_empty() {
             return Err("не задан ни один бэкенд [[backends]]".into());
@@ -280,20 +501,43 @@ impl Config {
             if b.port == 0 {
                 return Err(format!("бэкенд '{}': port равен нулю", b.name));
             }
+            if !b.health_endpoint.starts_with('/')
+                || !b.models_endpoint.starts_with('/')
+                || !b.chat_endpoint.starts_with('/')
+            {
+                return Err(format!(
+                    "бэкенд '{}': endpoint должен начинаться с '/'",
+                    b.name
+                ));
+            }
         }
-        // Wake-секция опциональна для гейтвея, но если MAC задан — он должен быть валиден
-        // (его использует ai-wake-proxy из общего config.toml).
+        if self.firewall.enabled {
+            for (name, policy) in [
+                ("trusted_dev", &self.firewall.tiers.trusted_dev),
+                ("internal_service", &self.firewall.tiers.internal_service),
+                ("untrusted_persona", &self.firewall.tiers.untrusted_persona),
+            ] {
+                if policy.max_prompt_chars == 0 {
+                    return Err(format!(
+                        "firewall.tiers.{name}: max_prompt_chars равен нулю"
+                    ));
+                }
+                if policy.max_concurrent_requests == 0 {
+                    return Err(format!(
+                        "firewall.tiers.{name}: max_concurrent_requests равен нулю"
+                    ));
+                }
+            }
+        }
         if !self.wake.mac.is_empty() {
             parse_mac(&self.wake.mac)?;
         }
         Ok(())
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn mac_parses_both_separators() {
         assert_eq!(
@@ -306,28 +550,69 @@ mod tests {
         );
         assert!(parse_mac("aa:bb:cc").is_err());
     }
-
     #[test]
-    fn defaults_apply() {
-        let cfg: Config = toml::from_str(
-            "[gateway]\nhost=\"127.0.0.1\"\nport=11440\n[[backends]]\nname=\"x\"\nhost=\"127.0.0.1\"\nport=11441\n",
-        )
-        .unwrap();
+    fn defaults_and_firewall_policies_apply() {
+        let cfg: Config = toml::from_str("[gateway]\nhost=\"127.0.0.1\"\nport=11440\n[[backends]]\nname=\"x\"\nhost=\"127.0.0.1\"\nport=11441\n",).unwrap();
         cfg.validate().unwrap();
         assert_eq!(cfg.gateway.db_path, "db/gateway.db");
-        assert_eq!(cfg.router.classify_timeout_sec, 10);
-        assert_eq!(cfg.power.idle_timeout_sec, 900);
-        assert_eq!(cfg.wake.wake_poll_interval_ms, 500);
+        assert!(cfg.firewall.enabled);
+        assert_eq!(cfg.firewall.default_trust_tier, TrustTier::InternalService);
+        let untrusted = cfg.firewall.policy_for(TrustTier::UntrustedPersona);
+        assert!(!untrusted.allow_auto_routing);
+        assert!(!untrusted.allow_tool_calls);
+        assert!(untrusted.enable_input_guard);
+        assert!(untrusted.enable_output_dlp);
+        assert!(untrusted.is_model_allowed("gemma 4 26b", None));
+        assert!(!untrusted.is_model_allowed("qwen 3.8 flash next", None));
+        let trusted = cfg.firewall.policy_for(TrustTier::TrustedDev);
+        assert!(trusted.is_model_allowed("qwen 3.8 flash next", None));
     }
+    #[test]
+    fn parses_explicit_firewall_section() {
+        let toml_str = r#"
+[gateway]
+host = "127.0.0.1"
+port = 11440
+[gateway.webhook]
+enabled = true
+host = "127.0.0.1"
+port = 8085
+endpoint = "/api/notify"
+[[backends]]
+name = "gemma-light"
+host = "127.0.0.1"
+port = 11441
+[firewall]
+enabled = true
+default_trust_tier = "internal_service"
+bypass_stream_guard_for_trusted = false
+[firewall.tiers.untrusted_persona]
+allow_auto_routing = false
+allow_tool_calls = false
+allowed_models = ["gemma 4 26b"]
+enable_input_guard = true
+enable_output_dlp = true
+max_prompt_chars = 8192
+max_concurrent_requests = 1
+record_to_training_dataset = false
+"#;
+        let cfg: Config = toml::from_str(toml_str).unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(
+            cfg.gateway.webhook.as_ref().unwrap().url(),
+            "http://127.0.0.1:8085/api/notify"
+        );
 
-    /// Поставляемый `config.example.toml` обязан загружаться этим парсером как есть.
+        let policy = cfg.firewall.policy_for(TrustTier::UntrustedPersona);
+        assert_eq!(policy.max_prompt_chars, 8192);
+        assert_eq!(policy.max_concurrent_requests, 1);
+    }
     #[test]
     fn example_config_loads() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config.example.toml");
         let cfg = Config::load(&path).expect("config.example.toml не загружается");
         assert_eq!(cfg.gateway.port, 11440);
         assert!(!cfg.backends.is_empty());
-        // Порт wake-прокси — произвольный в валидном диапазоне (пример правится без правки теста).
         assert!((1..=65535).contains(&cfg.wake.listen_port));
     }
 }

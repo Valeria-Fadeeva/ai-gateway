@@ -3,7 +3,6 @@ resolver = "3"
 members = ["crates/ai-gateway", "crates/ai-wake-proxy"]
 
 [workspace.package]
+license = "AGPL-3.0-or-later"
 version = "0.1.0"
 edition = "2024"
-authors = ["Valeria Fadeeva <valeria.fadeeva.me+melawy@gmail.com>"]
-license = "AGPL-3.0-or-later"

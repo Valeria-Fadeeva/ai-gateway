@@ -1,0 +1,9 @@
+// Разрешить сервису ai-gateway переводить хост в режим сна (Suspend)
+// при отсутствии активных запросов и интерактивных сессий.
+polkit.addRule(function(action, subject) {
+    if ((action.id == "org.freedesktop.login1.suspend" ||
+         action.id == "org.freedesktop.login1.suspend-multiple-sessions") &&
+        subject.user == "ai-gateway") {
+        return polkit.Result.YES;
+    }
+});

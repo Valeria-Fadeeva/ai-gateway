@@ -173,19 +173,20 @@ impl ServiceDiscovery {
         // 2. HTTP-пробы.
         for backend in &mut self.backends {
             let timeout = Duration::from_millis(backend.config.probe_timeout_ms.max(1));
-            let base = backend.config.base_url();
-            let healthy =
-                match tokio::time::timeout(timeout, self.http.get(format!("{base}/health")).send())
-                    .await
-                {
-                    Ok(Ok(r)) => r.status().is_success(),
-                    _ => false,
-                };
+            let healthy = match tokio::time::timeout(
+                timeout,
+                self.http.get(backend.config.health_url()).send(),
+            )
+            .await
+            {
+                Ok(Ok(r)) => r.status().is_success(),
+                _ => false,
+            };
             backend.healthy = healthy;
             if healthy {
                 backend.models = match tokio::time::timeout(
                     timeout,
-                    self.http.get(format!("{base}/v1/models")).send(),
+                    self.http.get(backend.config.models_url()).send(),
                 )
                 .await
                 {

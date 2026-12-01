@@ -1,0 +1,44 @@
+[Unit]
+Description=AI Gateway OpenAI-Compatible Inference Router & Firewall
+Documentation=https://melawy.ru
+After=network-online.target dbus.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ai-gateway
+Group=ai-gateway
+SupplementaryGroups=docker
+WorkingDirectory=/var/lib/ai-gateway
+ExecStart=/usr/bin/ai-gateway --config /etc/ai-gateway/config.toml
+Restart=always
+RestartSec=3s
+
+# Логирование и окружение
+Environment="RUST_LOG=info"
+
+# Изоляция и защита периметра (с сохранением доступа к D-Bus, /proc и docker.sock)
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+
+# Сетевые семейства: IPv4/IPv6 для HTTP-прокси и AF_UNIX для D-Bus и docker.sock
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+# Права записи строго в Btrfs nocow-директорию SQLite WAL
+ReadWritePaths=/var/lib/ai-gateway
+ReadOnlyPaths=/etc/ai-gateway /var/run/docker.sock
+
+# Лимиты дескрипторов для параллельных SSE-стримов
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,3 @@
+d /var/lib/ai-gateway 0750 ai-gateway ai-gateway -
+h /var/lib/ai-gateway - - - - +C
+d /etc/ai-gateway 0750 root ai-gateway -

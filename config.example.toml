@@ -1,48 +1,100 @@
-# Пример конфига `ai-gateway` и `ai-wake-proxy` (общий config.toml, AGPL-3.0-or-later).
-# Хост, порт и эндпоинты — отдельные поля.
+# Эталонный конфиг `ai-gateway` и `ai-wake-proxy` (AGPL-3.0-or-later).
+# Инвариант: host, port и endpoint — строго отдельные поля.
 
 [gateway]
-host = "127.0.0.1"
+host = "0.0.0.0"
 port = 11440
-db_path = "db/gateway.db"
-# Unix-socket Docker-демона: аудит контейнеров-клиентов (имя+образ по IP).
+db_path = "/var/lib/ai-gateway/gateway.db"
 docker_socket = "/var/run/docker.sock"
-# Аварийные уведомления при обрыве стрима Stream Guard'ом.
 notify_on_abort = true
-webhook_url = "http://127.0.0.1:8085/api/notify"
 
-# Один блок [[backends]] на экземпляр llama-server, запускаемый через systemd.
+# Уведомления при срабатывании Stream Guard или Firewall (раздельные поля)
+[gateway.webhook]
+enabled = true
+host = "127.0.0.1"
+port = 8085
+endpoint = "/api/notify"
+
+# Бэкенды llama-server, управляемые через systemd
 [[backends]]
 name = "gemma-light"
 host = "127.0.0.1"
 port = 11441
+health_endpoint = "/health"
+models_endpoint = "/v1/models"
+chat_endpoint = "/v1/chat/completions"
 systemd_unit = "llama-small.service"
-models_hint = ["Gemma-4-26B-A4B"]
+models_hint = ["WaifuGemma4-26b-a4b-v1.i1-Q4_K_M.gguf"]
 probe_timeout_ms = 300
 
 [[backends]]
 name = "qwen-flash"
 host = "127.0.0.1"
 port = 11442
+health_endpoint = "/health"
+models_endpoint = "/v1/models"
+chat_endpoint = "/v1/chat/completions"
 systemd_unit = "llama-server.service"
 models_hint = ["Qwen3.8-Flash-Next"]
 probe_timeout_ms = 300
 
 [router]
-# Ветки `auto`: лёгкая модель для быстрых запросов, тяжёлая для сложных.
 fast_model = "gemma 4 26b"
 heavy_model = "qwen 3.8 flash next"
-# Fallback-классификатор (max_tokens: 1, ответ FAST/HEAVY).
 classifier_model = "gemma 4 26b"
 classify_timeout_sec = 10
 
+# Разграничение контуров доверия и встроенный Input/Output Firewall
+[firewall]
+enabled = true
+# Режим для неопознанных локальных или LAN-клиентов без явного заголовка X-Trust-Tier
+default_trust_tier = "internal_service"
+# Отключать ли Stream Guard для TrustedDev (по умолчанию false — защита от NaN-кашки включена для всех)
+bypass_stream_guard_for_trusted = false
+
+# Контур 1: Доверенный разработчик и локальные агенты (omp, cli, cargo)
+[firewall.tiers.trusted_dev]
+allow_auto_routing = true
+allow_tool_calls = true
+allowed_models = ["*"]
+enable_input_guard = false
+enable_output_dlp = false
+max_prompt_chars = 524288
+max_concurrent_requests = 4
+record_to_training_dataset = true
+
+# Контур 2: Внутренние фоновые сервисы (Hindsight, melawy-doc-indexer)
+[firewall.tiers.internal_service]
+allow_auto_routing = true
+allow_tool_calls = true
+allowed_models = ["gemma 4 26b", "qwen 3.8 flash next", "auto"]
+enable_input_guard = false
+enable_output_dlp = false
+max_prompt_chars = 131072
+max_concurrent_requests = 2
+record_to_training_dataset = false
+
+# Контур 3: Публичный внешний контур (persona-chat-platform: Web <-> Telegram)
+[firewall.tiers.untrusted_persona]
+# Запрещаем авто-переключение на тяжёлую модель и вызов инструментов самой моделью
+allow_auto_routing = false
+allow_tool_calls = false
+allowed_models = ["WaifuGemma4-26b-a4b-v1.i1-Q4_K_M.gguf", "gemma 4 26b"]
+# Обязательная двусторонняя фильтрация (Input Guard + Output DLP)
+enable_input_guard = true
+enable_output_dlp = true
+block_base64_obfuscation = true
+block_template_tokens = true
+max_prompt_chars = 16384
+max_concurrent_requests = 2
+# Разделяем датасет: диалоги персоны пишем в БД с меткой untrusted_persona (или исключаем из dev-экспорта)
+record_to_training_dataset = false
+
 [power]
-# Простой без запросов дольше этого времени (сек) и без интерактивных сессий → Suspend.
 idle_timeout_sec = 900
 suspend_enabled = true
 
-# Секцию [wake] читает ai-wake-proxy на внешнем узле 24/7;
-# гейтвей разбирает её только для валидации.
+# Секция для внешнего узла 24/7 (`ai-wake-proxy`)
 [wake]
 mac = "aa:bb:cc:dd:ee:ff"
 gateway_host = "192.168.1.20"
@@ -54,5 +106,4 @@ wake_poll_interval_ms = 500
 broadcast_host = "255.255.255.255"
 wake_port = 9
 listen_host = "0.0.0.0"
-# На внешнем узле прокси — та же точка входа для клиентов, что у гейтвея.
 listen_port = 11440

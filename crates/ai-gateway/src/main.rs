@@ -1,15 +1,15 @@
 // SPDX-FileCopyrightText: 2026 Valeria Fadeeva <valeria.fadeeva.me+melawy@gmail.com>
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // This file is part of ai-gateway; the full license text is in the LICENSE
-// file and at <https://www.gnu.org/licenses/agpl-3.0.html>.
+// file and at <https://gnu.org>.
 
 //! `ai-gateway` — процесс: axum-сервер 11440, фоновый discovery, power-цикл,
+//! разграничение контуров доверия (`TrustTier`), двусторонний AI-файрвол и
 //! CLI-флаг экспорта траекторий в JSONL.
 
 use std::{
     net::SocketAddr,
-    path::Path,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -19,8 +19,9 @@ use std::{
 
 use ai_gateway::{
     audit::{self, AuditRecord},
-    config::{Config, GatewayConfig},
+    config::{Config, FirewallConfig, GatewayConfig, TrustTier},
     discovery::ServiceDiscovery,
+    firewall,
     power::PowerManager,
     router::{Class, Router},
     sse::{SseText, Utf8Stream},
@@ -38,7 +39,7 @@ use axum::{
 use clap::Parser;
 use futures_util::stream::{self, StreamExt};
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use tracing::{info, warn};
 
 /// CLI `ai-gateway`.
@@ -54,23 +55,54 @@ struct Cli {
     /// Экспортировать чистые диалоги в JSONL (датасет QLoRA) и выйти.
     #[arg(long, value_name = "PATH")]
     export_jsonl: Option<PathBuf>,
+    /// Фильтр контура доверия при экспорте JSONL (`trusted_dev`, `all`).
+    #[arg(long, default_value = "trusted_dev")]
+    trust_tier: String,
+}
+
+struct TierSemaphores {
+    trusted_dev: Arc<Semaphore>,
+    internal_service: Arc<Semaphore>,
+    untrusted_persona: Arc<Semaphore>,
+}
+
+impl TierSemaphores {
+    fn from_firewall(fw: &FirewallConfig) -> Self {
+        Self {
+            trusted_dev: Arc::new(Semaphore::new(
+                fw.tiers.trusted_dev.max_concurrent_requests.max(1),
+            )),
+            internal_service: Arc::new(Semaphore::new(
+                fw.tiers.internal_service.max_concurrent_requests.max(1),
+            )),
+            untrusted_persona: Arc::new(Semaphore::new(
+                fw.tiers.untrusted_persona.max_concurrent_requests.max(1),
+            )),
+        }
+    }
+
+    fn for_tier(&self, tier: TrustTier) -> &Arc<Semaphore> {
+        match tier {
+            TrustTier::TrustedDev => &self.trusted_dev,
+            TrustTier::InternalService => &self.internal_service,
+            TrustTier::UntrustedPersona => &self.untrusted_persona,
+        }
+    }
 }
 
 struct AppState {
     discovery: Mutex<ServiceDiscovery>,
     router: Router,
+    firewall: FirewallConfig,
+    semaphores: TierSemaphores,
     power: Arc<PowerManager>,
     telemetry: telemetry::TelemetryHandle,
     http: reqwest::Client,
-    /// HTTP-клиент поверх `/var/run/docker.sock` для аудита контейнеров.
     docker_http: reqwest::Client,
-    /// Порт прослушивания гейтвея — для поиска клиентского сокета в /proc.
     gateway_port: u16,
-    /// Оповещения при обрыве Stream Guard'ом (notify-send / webhook).
     notifier: AbortNotifier,
 }
 
-/// Оповещение об аварии инференса: `notify-send` и/или POST JSON на webhook.
 #[derive(Clone, Default)]
 struct AbortNotifier {
     notify_send: bool,
@@ -79,15 +111,20 @@ struct AbortNotifier {
 
 impl AbortNotifier {
     fn from_config(cfg: &GatewayConfig) -> Self {
+        let webhook = cfg
+            .webhook
+            .as_ref()
+            .filter(|w| w.enabled)
+            .map(|w| (cfg_http_client(), w.url()));
         Self {
             notify_send: cfg.notify_on_abort,
-            webhook: cfg.webhook_url.clone().map(|url| (cfg_http_client(), url)),
+            webhook,
         }
     }
 
-    async fn fire(&self, reason: &str, model: &str) {
+    async fn fire(&self, event: &str, reason: &str, model: &str) {
         if self.notify_send {
-            let args = ["ai-gateway: Stream Guard", &format!("{model}: {reason}")];
+            let args = ["ai-gateway: Guard", &format!("{model}: {reason}")];
             if let Err(e) = tokio::process::Command::new("notify-send")
                 .args(args)
                 .status()
@@ -99,7 +136,7 @@ impl AbortNotifier {
         if let Some((client, url)) = &self.webhook {
             let body = json!({
                 "source": "ai-gateway",
-                "event": "stream_guard_abort",
+                "event": event,
                 "reason": reason,
                 "model": model,
                 "timestamp": now_iso(),
@@ -111,24 +148,20 @@ impl AbortNotifier {
     }
 }
 
-/// Короткоживущий клиент для уведомлений (отдельный от прокси-трафика).
 fn cfg_http_client() -> reqwest::Client {
     reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(5))
+        .timeout(Duration::from_secs(5))
         .build()
         .unwrap_or_default()
 }
-
-/// Состояние одной стримящейся передачи: guard + инкрементальный collector
-/// текста ассистента (для траектории пишем ответ, а не сырые SSE-кадры).
 struct StreamState {
     guard: StreamGuard,
     utf8: Utf8Stream,
     sse: SseText,
     abort_reason: Option<&'static str>,
+    first_token_ms: Option<u64>,
 }
 
-/// Лимит накапливаемого текста стрима для траектории.
 const TRAJECTORY_TEXT_LIMIT: usize = 128 * 1024;
 
 type ApiError = (StatusCode, Json<Value>);
@@ -146,9 +179,40 @@ fn now_iso() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
+fn extract_timings(payload: &Value) -> (Option<u64>, Option<u64>, Option<f64>, Option<f64>) {
+    let usage = payload.get("usage");
+    let timings = payload.get("timings");
+
+    let prompt_tokens = usage
+        .and_then(|u| u.get("prompt_tokens"))
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            timings
+                .and_then(|t| t.get("prompt_n"))
+                .and_then(Value::as_u64)
+        });
+    let completion_tokens = usage
+        .and_then(|u| u.get("completion_tokens"))
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            timings
+                .and_then(|t| t.get("predicted_n"))
+                .and_then(Value::as_u64)
+        });
+    let prefill_tps = timings
+        .and_then(|t| t.get("prompt_per_second"))
+        .and_then(Value::as_f64);
+    let decode_tps = timings
+        .and_then(|t| t.get("predicted_per_second"))
+        .and_then(Value::as_f64);
+
+    (prompt_tokens, completion_tokens, prefill_tps, decode_tps)
+}
+
 fn log_audit(
     peer: &SocketAddr,
     user_agent: &Option<String>,
+    trust_tier: TrustTier,
     requested: &str,
     resolved: Option<&str>,
     started: Instant,
@@ -157,6 +221,7 @@ fn log_audit(
     let rec = AuditRecord {
         client_ip: peer.ip().to_string(),
         user_agent: user_agent.clone(),
+        trust_tier: trust_tier.as_str().to_string(),
         requested_model: requested.to_string(),
         resolved_model: resolved.map(str::to_owned),
         duration_ms: started.elapsed().as_millis(),
@@ -203,11 +268,13 @@ async fn chat(
 ) -> Result<Response, ApiError> {
     let started = Instant::now();
     let _active = st.power.begin();
-    // Идентификация клиента идёт параллельно инференсу и не задерживает токены.
-    let docker = st.docker_http.clone();
-    let ident = tokio::spawn(audit::identify(docker.clone(), st.gateway_port, peer));
+
     let user_agent = headers
         .get(axum::http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let trust_header = headers
+        .get("x-trust-tier")
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
     let requested = body
@@ -221,6 +288,80 @@ async fn chat(
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned)
         .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
+
+    // Определяем клиента и контур доверия до маршрутизации.
+    let identity = audit::identify(
+        st.docker_http.clone(),
+        st.gateway_port,
+        peer,
+        trust_header,
+        st.firewall.default_trust_tier,
+    )
+    .await;
+    let tier = identity.trust_tier;
+    let policy = st.firewall.policy_for(tier);
+
+    // Ограничение параллельных слотов для текущего контура.
+    let _tier_permit = st
+        .semaphores
+        .for_tier(tier)
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| {
+            api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "семафор закрыт",
+                "internal",
+            )
+        })?;
+
+    // Входной периметр безопасности (длина, tools, спецтокены, Base64, инъекции).
+    if st.firewall.enabled
+        && let Err(violation) = firewall::check_input(&body, policy)
+    {
+        warn!(
+            "Firewall blocked ({}): {} [{}]",
+            tier.as_str(),
+            violation.code,
+            violation.message
+        );
+        st.telemetry.metric(MetricRow {
+            timestamp: now_iso(),
+            client_ip: peer.ip().to_string(),
+            client_type: identity.client_type.as_str().to_string(),
+            client_name: identity.name.clone(),
+            trust_tier: tier.as_str().to_string(),
+            requested_model: requested.clone(),
+            resolved_model: None,
+            backend_port: None,
+            prompt_tokens: None,
+            completion_tokens: None,
+            ttft_ms: None,
+            prefill_tps: None,
+            decode_tps: None,
+            status: MetricStatus::FirewallBlocked,
+        });
+        let notifier = st.notifier.clone();
+        let code = violation.code;
+        let req_m = requested.clone();
+        tokio::spawn(async move {
+            notifier.fire("firewall_blocked", code, &req_m).await;
+        });
+        let status = StatusCode::from_u16(violation.status_code).unwrap_or(StatusCode::BAD_REQUEST);
+        return Err(api_error(status, violation.message, violation.code));
+    }
+
+    if st.firewall.enabled
+        && !policy.allow_auto_routing
+        && (requested == "auto" || requested.is_empty())
+    {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "автоматическая маршрутизация (auto) запрещена для текущего контура доверия",
+            "policy_violation",
+        ));
+    }
 
     // --- маршрутизация (короткая секция под локом discovery) ---
     let routed = {
@@ -241,10 +382,10 @@ async fn chat(
         };
         decision.and_then(|(route, class)| {
             let backend = discovery.backend(route.backend_index)?;
-            Some((route, class, backend.config.base_url(), backend.config.port))
+            Some((route, class, backend.config.chat_url(), backend.config.port))
         })
     };
-    let (route, _class, base_url, backend_port) = match routed {
+    let (route, _class, chat_url, backend_port) = match routed {
         Some(r) => r,
         None => {
             let shown = if requested.is_empty() {
@@ -260,33 +401,46 @@ async fn chat(
         }
     };
 
+    if st.firewall.enabled && !policy.is_model_allowed(&requested, Some(&route.model_id)) {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            format!(
+                "модель '{}' не разрешена для контура '{}'",
+                route.model_id,
+                tier.as_str()
+            ),
+            "model_not_allowed",
+        ));
+    }
+
     // --- пересылка исходного запроса с подменённым id модели ---
     let mut backend_body = body.clone();
     backend_body["model"] = Value::String(route.model_id.clone());
-    let mut req = st
-        .http
-        .post(format!("{base_url}/v1/chat/completions"))
-        .json(&backend_body);
+    if want_stream && backend_body.get("stream_options").is_none() {
+        backend_body["stream_options"] = json!({"include_usage": true});
+    }
+
+    let mut req = st.http.post(&chat_url).json(&backend_body);
     if let Some(auth) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()) {
         req = req.header(AUTHORIZATION, auth);
     }
     let resp = req.send().await.map_err(|e| {
         api_error(
             StatusCode::BAD_GATEWAY,
-            format!("бэкенд {}: {e}", base_url),
+            format!("бэкенд {}: {e}", chat_url),
             "backend_error",
         )
     })?;
     let http_status = resp.status();
 
-    // --- нестримящий ответ: читаем целиком, пишем телеметрию ---
+    // --- нестримящий ответ: StreamGuard + Output DLP + телеметрия ---
     if !want_stream {
-        let payload: Value = resp.json().await.unwrap_or_else(
+        let mut payload: Value = resp.json().await.unwrap_or_else(
             |_| json!({"error": {"message": "бэкенд вернул не-JSON", "type": "backend_error"}}),
         );
         let ok = http_status.is_success();
-        let usage = payload.get("usage");
-        let text = payload
+        let (prompt_tokens, completion_tokens, prefill_tps, decode_tps) = extract_timings(&payload);
+        let raw_text = payload
             .get("choices")
             .and_then(|c| c.get(0))
             .and_then(|c| c.get("message"))
@@ -294,6 +448,64 @@ async fn chat(
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
+
+        let use_guard =
+            !(tier == TrustTier::TrustedDev && st.firewall.bypass_stream_guard_for_trusted);
+        let enable_dlp = st.firewall.enabled && policy.enable_output_dlp;
+        let mut guard_abort: Option<&'static str> = None;
+
+        if ok && use_guard {
+            let mut g = StreamGuard::with_dlp(enable_dlp);
+            if let GuardAction::Abort { reason } = g.feed(&raw_text) {
+                guard_abort = Some(reason);
+            }
+        }
+
+        if let Some(reason) = guard_abort {
+            warn!("Output Guard (non-stream): обрыв ответа — {reason}");
+            let notifier = st.notifier.clone();
+            let model = route.model_id.clone();
+            tokio::spawn(async move {
+                notifier.fire("output_guard_abort", reason, &model).await;
+            });
+            st.telemetry.metric(MetricRow {
+                timestamp: now_iso(),
+                client_ip: peer.ip().to_string(),
+                client_type: identity.client_type.as_str().to_string(),
+                client_name: identity.name.clone(),
+                trust_tier: tier.as_str().to_string(),
+                requested_model: requested.clone(),
+                resolved_model: Some(route.model_id.clone()),
+                backend_port: Some(backend_port),
+                prompt_tokens,
+                completion_tokens,
+                ttft_ms: Some(started.elapsed().as_millis() as u64),
+                prefill_tps,
+                decode_tps,
+                status: MetricStatus::StreamGuardAborted,
+            });
+            return Err(api_error(
+                StatusCode::BAD_GATEWAY,
+                format!("Output Guard: {reason}"),
+                "stream_guard_abort",
+            ));
+        }
+
+        let (clean_text, _) = if ok && st.firewall.enabled {
+            firewall::sanitize_output(&raw_text, enable_dlp)
+        } else {
+            (raw_text, false)
+        };
+
+        if let Some(msg) = payload
+            .get_mut("choices")
+            .and_then(|c| c.get_mut(0))
+            .and_then(|c| c.get_mut("message"))
+            && msg.get("content").is_some()
+        {
+            msg["content"] = Value::String(clean_text.clone());
+        }
+
         let tool_calls = payload
             .get("choices")
             .and_then(|c| c.get(0))
@@ -305,37 +517,34 @@ async fn chat(
         } else {
             MetricStatus::BackendError
         };
-        let identity = ident.await.unwrap_or_else(|_| audit::fallback(peer.ip()));
         st.telemetry.metric(MetricRow {
             timestamp: now_iso(),
             client_ip: peer.ip().to_string(),
             client_type: identity.client_type.as_str().to_string(),
             client_name: identity.name.clone(),
+            trust_tier: tier.as_str().to_string(),
             requested_model: requested.clone(),
             resolved_model: Some(route.model_id.clone()),
             backend_port: Some(backend_port),
-            prompt_tokens: usage
-                .and_then(|u| u.get("prompt_tokens"))
-                .and_then(Value::as_u64),
-            completion_tokens: usage
-                .and_then(|u| u.get("completion_tokens"))
-                .and_then(Value::as_u64),
-            ttft_ms: None,
-            prefill_tps: None,
-            decode_tps: None,
+            prompt_tokens,
+            completion_tokens,
+            ttft_ms: Some(started.elapsed().as_millis() as u64),
+            prefill_tps,
+            decode_tps,
             status,
         });
-        if ok {
+        if ok && policy.record_to_training_dataset {
             st.telemetry.trajectory(TrajectoryRow {
                 session_id,
                 timestamp: now_iso(),
+                trust_tier: tier.as_str().to_string(),
                 model: route.model_id.clone(),
                 messages_json: body
                     .get("messages")
                     .map(Value::to_string)
                     .unwrap_or_else(|| "[]".into()),
                 tool_calls_json: tool_calls,
-                response_text: text,
+                response_text: clean_text,
                 is_clean: true,
                 user_feedback: None,
             });
@@ -343,6 +552,7 @@ async fn chat(
         log_audit(
             &peer,
             &user_agent,
+            tier,
             &requested,
             Some(&route.model_id),
             started,
@@ -351,7 +561,7 @@ async fn chat(
         return Ok((http_status, Json(payload)).into_response());
     }
 
-    // --- стриминг: SSE насквозь через Stream Guard ---
+    // --- стриминг: SSE насквозь через Stream Guard + DLP ---
     if !http_status.is_success() {
         let text: String = resp
             .text()
@@ -361,15 +571,15 @@ async fn chat(
             .take(300)
             .collect();
         warn!(
-            "бэкенд {base_url} ответил HTTP {} для стрима: {text}",
+            "бэкенд {chat_url} ответил HTTP {} для стрима: {text}",
             http_status.as_u16()
         );
-        let identity = ident.await.unwrap_or_else(|_| audit::fallback(peer.ip()));
         st.telemetry.metric(MetricRow {
             timestamp: now_iso(),
             client_ip: peer.ip().to_string(),
             client_type: identity.client_type.as_str().to_string(),
             client_name: identity.name.clone(),
+            trust_tier: tier.as_str().to_string(),
             requested_model: requested.clone(),
             resolved_model: Some(route.model_id.clone()),
             backend_port: Some(backend_port),
@@ -383,6 +593,7 @@ async fn chat(
         log_audit(
             &peer,
             &user_agent,
+            tier,
             &requested,
             Some(&route.model_id),
             started,
@@ -390,16 +601,19 @@ async fn chat(
         );
         return Err(api_error(
             StatusCode::BAD_GATEWAY,
-            format!("бэкенд {base_url}: HTTP {}", http_status.as_u16()),
+            format!("бэкенд {chat_url}: HTTP {}", http_status.as_u16()),
             "backend_error",
         ));
     }
 
+    let enable_dlp = st.firewall.enabled && policy.enable_output_dlp;
+    let record_dataset = policy.record_to_training_dataset;
     let shared = Arc::new(std::sync::Mutex::new(StreamState {
-        guard: StreamGuard::new(),
+        guard: StreamGuard::with_dlp(enable_dlp),
         utf8: Utf8Stream::new(),
         sse: SseText::new(),
         abort_reason: None,
+        first_token_ms: None,
     }));
     let aborted = Arc::new(AtomicBool::new(false));
     let (s_map, s_fin) = (Arc::clone(&shared), Arc::clone(&shared));
@@ -417,11 +631,12 @@ async fn chat(
                         return Ok(Bytes::new());
                     }
                     let mut state = s.lock().unwrap_or_else(|e| e.into_inner());
-                    // Инкрементное UTF-8: байты разорванного на границе куска
-                    // символа дождутся продолжения; U+FFFD — только на реальный мусор.
                     let decoded = state.utf8.feed(&bytes);
                     if decoded.is_empty() {
                         return Ok(bytes);
+                    }
+                    if state.first_token_ms.is_none() && decoded.contains("\"content\"") {
+                        state.first_token_ms = Some(started.elapsed().as_millis() as u64);
                     }
                     if let GuardAction::Abort { reason } = state.guard.feed(&decoded) {
                         ab.store(true, Ordering::Relaxed);
@@ -438,26 +653,23 @@ async fn chat(
         }
     });
 
-    // После закрытия потока — метрики и траектория (не блокируя отдачу).
     let st_notifier = st.notifier.clone();
     let finalizer = stream::once(async move {
         let was_aborted = ab_fin.load(Ordering::Relaxed);
-        let identity = ident.await.unwrap_or_else(|_| audit::fallback(peer.ip()));
-        let (mut text, abort_reason) = {
+        let (mut text, abort_reason, ttft_ms) = {
             let mut state = s_fin.lock().unwrap_or_else(|e| e.into_inner());
             let rest = state.utf8.finish();
             if !rest.is_empty() {
                 state.sse.feed(&rest);
             }
-            (state.sse.finish(), state.abort_reason)
+            (state.sse.finish(), state.abort_reason, state.first_token_ms)
         };
         if let Some(reason) = abort_reason {
             text.push_str(&format!(" [stream_guard:{reason}]"));
-            // Уведомления — отдельной задачей, чтобы не задерживать финализацию стрима.
             let notifier = st_notifier.clone();
             let model = model_id.clone();
             tokio::spawn(async move {
-                notifier.fire(reason, &model).await;
+                notifier.fire("stream_guard_abort", reason, &model).await;
             });
         }
         if text.len() > TRAJECTORY_TEXT_LIMIT {
@@ -477,32 +689,37 @@ async fn chat(
             client_ip: peer.ip().to_string(),
             client_type: identity.client_type.as_str().to_string(),
             client_name: identity.name.clone(),
+            trust_tier: tier.as_str().to_string(),
             requested_model: requested.clone(),
             resolved_model: Some(model_id.clone()),
             backend_port: Some(backend_port),
             prompt_tokens: None,
             completion_tokens: None,
-            ttft_ms: None,
+            ttft_ms,
             prefill_tps: None,
             decode_tps: None,
             status,
         });
-        telemetry.trajectory(TrajectoryRow {
-            session_id,
-            timestamp: now_iso(),
-            model: model_id.clone(),
-            messages_json: body
-                .get("messages")
-                .map(Value::to_string)
-                .unwrap_or_else(|| "[]".into()),
-            tool_calls_json: None,
-            response_text: text,
-            is_clean: !was_aborted,
-            user_feedback: None,
-        });
+        if record_dataset {
+            telemetry.trajectory(TrajectoryRow {
+                session_id,
+                timestamp: now_iso(),
+                trust_tier: tier.as_str().to_string(),
+                model: model_id.clone(),
+                messages_json: body
+                    .get("messages")
+                    .map(Value::to_string)
+                    .unwrap_or_else(|| "[]".into()),
+                tool_calls_json: None,
+                response_text: text,
+                is_clean: !was_aborted,
+                user_feedback: None,
+            });
+        }
         log_audit(
             &peer,
             &user_agent,
+            tier,
             &requested,
             Some(&model_id),
             started,
@@ -530,14 +747,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
     let config = Config::load(&cli.config)?;
     if let Some(out) = &cli.export_jsonl {
-        let n = telemetry::export_jsonl(Path::new(&config.gateway.db_path), out).await?;
+        let tier_filter = if cli.trust_tier.eq_ignore_ascii_case("all") {
+            None
+        } else {
+            Some(cli.trust_tier.as_str())
+        };
+        let n =
+            telemetry::export_jsonl(Path::new(&config.gateway.db_path), out, tier_filter).await?;
         println!("экспортировано траекторий: {n} -> {}", out.display());
         return Ok(());
     }
     let telemetry = telemetry::spawn(Path::new(&config.gateway.db_path)).await?;
+    let semaphores = TierSemaphores::from_firewall(&config.firewall);
     let state = Arc::new(AppState {
         discovery: Mutex::new(ServiceDiscovery::new(&config.backends)),
         router: Router::new(&config.router),
+        firewall: config.firewall.clone(),
+        semaphores,
         power: Arc::new(PowerManager::new(
             config.power.idle_timeout_sec,
             config.power.suspend_enabled,
@@ -546,14 +772,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         http: reqwest::Client::new(),
         docker_http: reqwest::Client::builder()
             .unix_socket(config.gateway.docker_socket.as_path())
-            .timeout(std::time::Duration::from_millis(500))
+            .timeout(Duration::from_millis(500))
             .build()
             .unwrap_or_default(),
         gateway_port: config.gateway.port,
         notifier: AbortNotifier::from_config(&config.gateway),
     });
 
-    // Фоновый discovery-цикл (2 с): /health + /v1/models всех бэкендов.
     {
         let state = Arc::clone(&state);
         tokio::spawn(async move {
@@ -563,7 +788,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         });
     }
-    // Фоновый power-цикл (10 с): проверка простоя.
     {
         let power = Arc::clone(&state.power);
         tokio::spawn(async move {

@@ -1,10 +1,11 @@
-# Сборка
+# Сборка Rust
 /target/
 
 # Локальные состояние и конфиг (хостовые пути/порты)
 /config.toml
 /db/
 /logs/
+/log/
 *.log
 
 # Экспортированные датасеты
@@ -12,3 +13,24 @@
 
 # Временные файлы редактора Kate
 *.kate-swp
+
+# Packaging artifacts
+/packaging/pkg/
+/packaging/src/
+*.pkg.tar.zst
+*.pkg.tar.xz
+
+# Local runtime configs & secrets (ONLY *.example.toml goes to Git!)
+config.toml
+*.env
+.env*
+*.pem
+*.key
+*.session
+
+# SQLite WAL databases & exports
+*.db
+*.db-wal
+*.db-shm
+/data/
+/exports/

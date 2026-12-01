@@ -1,16 +1,17 @@
 // SPDX-FileCopyrightText: 2026 Valeria Fadeeva <valeria.fadeeva.me+melawy@gmail.com>
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // This file is part of ai-gateway; the full license text is in the LICENSE
-// file and at <https://www.gnu.org/licenses/agpl-3.0.html>.
+// file and at <https://gnu.org>.
 
 //! Асинхронная телеметрия: SQLite (WAL) + фоновый воркер записи через `mpsc`,
-//! экспорт чистых диалогов в JSONL для датасетов QLoRA/DPO.
-//!
-//! Схемы соответствуют контракту AGENTS.md §2 и не меняются без миграции.
+//! безопасная миграция `trust_tier` и экспорт чистых диалогов в JSONL для датасетов QLoRA/DPO.
 
 use std::path::Path;
 
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
+use sqlx::{
+    Row,
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions},
+};
 use tokio::sync::mpsc;
 
 /// Статус обработки запроса (колонка `status`).
@@ -19,6 +20,7 @@ pub enum MetricStatus {
     Ok,
     StreamGuardAborted,
     BackendError,
+    FirewallBlocked,
 }
 
 impl MetricStatus {
@@ -27,18 +29,19 @@ impl MetricStatus {
             Self::Ok => "ok",
             Self::StreamGuardAborted => "stream_guard_aborted",
             Self::BackendError => "backend_error",
+            Self::FirewallBlocked => "firewall_blocked",
         }
     }
 }
 
 /// Строка `inference_metrics`.
 #[derive(Debug, Clone)]
-#[allow(clippy::struct_excessive_bools)]
 pub struct MetricRow {
     pub timestamp: String,
     pub client_ip: String,
     pub client_type: String,
     pub client_name: Option<String>,
+    pub trust_tier: String,
     pub requested_model: String,
     pub resolved_model: Option<String>,
     pub backend_port: Option<u16>,
@@ -55,12 +58,13 @@ pub struct MetricRow {
 pub struct TrajectoryRow {
     pub session_id: String,
     pub timestamp: String,
+    pub trust_tier: String,
     pub model: String,
     /// Полный массив messages в формате OpenAI (JSON-строка).
     pub messages_json: String,
     pub tool_calls_json: Option<String>,
     pub response_text: String,
-    /// false при срабатывании Stream Guard.
+    /// false при срабатывании Stream Guard или Firewall.
     pub is_clean: bool,
     /// Для фильтрации лучших траекторий при экспорте.
     pub user_feedback: Option<i64>,
@@ -92,8 +96,9 @@ CREATE TABLE IF NOT EXISTS inference_metrics (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     timestamp TEXT NOT NULL,
     client_ip TEXT NOT NULL,
-    client_type TEXT NOT NULL CHECK (client_type IN ('host_pid','docker_container','lan_vpn')),
+    client_type TEXT NOT NULL,
     client_name TEXT,
+    trust_tier TEXT NOT NULL DEFAULT 'trusted_dev',
     requested_model TEXT NOT NULL,
     resolved_model TEXT,
     backend_port INTEGER,
@@ -102,13 +107,14 @@ CREATE TABLE IF NOT EXISTS inference_metrics (
     ttft_ms INTEGER,
     prefill_tps REAL,
     decode_tps REAL,
-    status TEXT NOT NULL CHECK (status IN ('ok','stream_guard_aborted','backend_error'))
+    status TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_metrics_ts ON inference_metrics (timestamp);
 CREATE TABLE IF NOT EXISTS dialog_trajectories (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id TEXT NOT NULL,
     timestamp TEXT NOT NULL,
+    trust_tier TEXT NOT NULL DEFAULT 'trusted_dev',
     model TEXT NOT NULL,
     messages_json TEXT NOT NULL,
     tool_calls_json TEXT,
@@ -117,9 +123,32 @@ CREATE TABLE IF NOT EXISTS dialog_trajectories (
     user_feedback INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_traj_session ON dialog_trajectories (session_id);
+CREATE INDEX IF NOT EXISTS idx_traj_trust ON dialog_trajectories (trust_tier, is_clean);
 ";
 
-/// Открыть базу (WAL), поднять схему, запустить фоновый воркер записи.
+async fn ensure_column(
+    pool: &SqlitePool,
+    pragma_sql: &'static str,
+    column: &str,
+    alter_sql: &'static str,
+) -> Result<(), String> {
+    let rows = sqlx::query(pragma_sql)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| format!("pragma {pragma_sql}: {e}"))?;
+    let exists = rows
+        .iter()
+        .any(|r| r.try_get::<String, _>("name").is_ok_and(|n| n == column));
+    if !exists {
+        sqlx::raw_sql(alter_sql)
+            .execute(pool)
+            .await
+            .map_err(|e| format!("миграция {column}: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Открыть базу (WAL), поднять схему, применить миграции, запустить фоновый воркер записи.
 pub async fn spawn(db_path: &Path) -> Result<TelemetryHandle, String> {
     if let Some(parent) = db_path.parent() {
         std::fs::create_dir_all(parent)
@@ -139,6 +168,21 @@ pub async fn spawn(db_path: &Path) -> Result<TelemetryHandle, String> {
         .await
         .map_err(|e| format!("схема telemetry: {e}"))?;
 
+    ensure_column(
+        &pool,
+        "PRAGMA table_info(inference_metrics);",
+        "trust_tier",
+        "ALTER TABLE inference_metrics ADD COLUMN trust_tier TEXT NOT NULL DEFAULT 'trusted_dev';",
+    )
+    .await?;
+    ensure_column(
+        &pool,
+        "PRAGMA table_info(dialog_trajectories);",
+        "trust_tier",
+        "ALTER TABLE dialog_trajectories ADD COLUMN trust_tier TEXT NOT NULL DEFAULT 'trusted_dev';",
+    )
+    .await?;
+
     let (tx, mut rx) = mpsc::unbounded_channel::<TelemetryMsg>();
     tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
@@ -146,14 +190,15 @@ pub async fn spawn(db_path: &Path) -> Result<TelemetryHandle, String> {
                 TelemetryMsg::Metric(m) => {
                     sqlx::query(
                         "INSERT INTO inference_metrics (timestamp, client_ip, client_type, \
-                         client_name, requested_model, resolved_model, backend_port, \
+                         client_name, trust_tier, requested_model, resolved_model, backend_port, \
                          prompt_tokens, completion_tokens, ttft_ms, prefill_tps, decode_tps, status) \
-                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
                     )
                     .bind(&m.timestamp)
                     .bind(&m.client_ip)
                     .bind(&m.client_type)
                     .bind(&m.client_name)
+                    .bind(&m.trust_tier)
                     .bind(&m.requested_model)
                     .bind(&m.resolved_model)
                     .bind(m.backend_port.map(i64::from))
@@ -168,12 +213,13 @@ pub async fn spawn(db_path: &Path) -> Result<TelemetryHandle, String> {
                 }
                 TelemetryMsg::Trajectory(t) => {
                     sqlx::query(
-                        "INSERT INTO dialog_trajectories (session_id, timestamp, model, \
+                        "INSERT INTO dialog_trajectories (session_id, timestamp, trust_tier, model, \
                          messages_json, tool_calls_json, response_text, is_clean, user_feedback) \
-                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
                     )
                     .bind(&t.session_id)
                     .bind(&t.timestamp)
+                    .bind(&t.trust_tier)
                     .bind(&t.model)
                     .bind(&t.messages_json)
                     .bind(&t.tool_calls_json)
@@ -192,8 +238,8 @@ pub async fn spawn(db_path: &Path) -> Result<TelemetryHandle, String> {
     Ok(TelemetryHandle { tx })
 }
 
-/// Строка экспорта: `session_id, timestamp, model, messages_json, tool_calls_json, response_text, user_feedback`.
 type ExportRow = (
+    String,
     String,
     String,
     String,
@@ -203,9 +249,12 @@ type ExportRow = (
     Option<i64>,
 );
 
-/// Экспорт траекторий в JSONL: только чистые, без отрицательного `user_feedback`.
-/// Одна строка = один диалог для обучения (messages — разобранное поле `messages_json`).
-pub async fn export_jsonl(db_path: &Path, out: &Path) -> Result<u64, String> {
+/// Экспорт траекторий в JSONL: только чистые, с фильтром по `trust_tier`.
+pub async fn export_jsonl(
+    db_path: &Path,
+    out: &Path,
+    trust_tier_filter: Option<&str>,
+) -> Result<u64, String> {
     let options = SqliteConnectOptions::new()
         .filename(db_path)
         .read_only(true)
@@ -215,15 +264,27 @@ pub async fn export_jsonl(db_path: &Path, out: &Path) -> Result<u64, String> {
         .connect_with(options)
         .await
         .map_err(|e| format!("sqlite '{}' для экспорта: {e}", db_path.display()))?;
-    let rows: Vec<ExportRow> =
+
+    let rows: Vec<ExportRow> = if let Some(tier) = trust_tier_filter {
         sqlx::query_as(
-            "SELECT session_id, timestamp, model, messages_json, tool_calls_json, response_text, user_feedback \
-             FROM dialog_trajectories WHERE is_clean = 1 AND (user_feedback IS NULL OR user_feedback >= 1) \
-             ORDER BY id",
+            "SELECT session_id, timestamp, trust_tier, model, messages_json, tool_calls_json, response_text, user_feedback \
+             FROM dialog_trajectories WHERE is_clean = 1 AND trust_tier = ?1 \
+             AND (user_feedback IS NULL OR user_feedback >= 1) ORDER BY id",
+        )
+        .bind(tier)
+        .fetch_all(&pool)
+        .await
+        .map_err(|e| format!("запрос экспорта: {e}"))?
+    } else {
+        sqlx::query_as(
+            "SELECT session_id, timestamp, trust_tier, model, messages_json, tool_calls_json, response_text, user_feedback \
+             FROM dialog_trajectories WHERE is_clean = 1 \
+             AND (user_feedback IS NULL OR user_feedback >= 1) ORDER BY id",
         )
         .fetch_all(&pool)
         .await
-        .map_err(|e| format!("запрос экспорта: {e}"))?;
+        .map_err(|e| format!("запрос экспорта: {e}"))?
+    };
     drop(pool);
 
     if let Some(parent) = out.parent() {
@@ -235,8 +296,16 @@ pub async fn export_jsonl(db_path: &Path, out: &Path) -> Result<u64, String> {
     );
     use std::io::Write as _;
     let mut count = 0u64;
-    for (session_id, timestamp, model, messages_json, tool_calls_json, response_text, feedback) in
-        rows
+    for (
+        session_id,
+        timestamp,
+        trust_tier,
+        model,
+        messages_json,
+        tool_calls_json,
+        response_text,
+        feedback,
+    ) in rows
     {
         let messages: serde_json::Value = serde_json::from_str(&messages_json)
             .unwrap_or_else(|_| serde_json::Value::String(messages_json.clone()));
@@ -245,6 +314,7 @@ pub async fn export_jsonl(db_path: &Path, out: &Path) -> Result<u64, String> {
         let line = serde_json::json!({
             "session_id": session_id,
             "timestamp": timestamp,
+            "trust_tier": trust_tier,
             "model": model,
             "messages": messages,
             "tool_calls": tool_calls,

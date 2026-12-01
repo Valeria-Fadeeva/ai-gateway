@@ -1,25 +1,31 @@
 // SPDX-FileCopyrightText: 2026 Valeria Fadeeva <valeria.fadeeva.me+melawy@gmail.com>
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // This file is part of ai-wake-proxy; the full license text is in the LICENSE
-// file and at <https://www.gnu.org/licenses/agpl-3.0.html>.
+// file and at <https://gnu.org>.
 
 //! `ai-wake-proxy` — минимальный прозрачный TCP-прокси с Wake-on-LAN для
 //! внешнего узла 24/7 (роутер/второй ПК). Никаких тяжёлых зависимостей.
 //!
-//! Поток (контракт AGENTS.md §2): health-пробa гейтвея с таймаутом 300 мс →
-//! если сервер спит, Magic Packet на MAC из конфига и удержание соединения
-//! клиента с polling `/health` каждые 500 мс до `wake_timeout_sec` → затем
-//! прозрачное проксирование исходного HTTP-запроса.
+//! Поток: health-проба гейтвея с таймаутом 300 мс → если сервер спит,
+//! Magic Packet (с дедупликацией 5 сек) и удержание соединения клиента
+//! с polling `/health` каждые 500 мс до `wake_timeout_sec` → прозрачное проксирование.
 
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use serde::Deserialize;
 use tokio::{
-    io::copy_bidirectional,
-    net::{TcpStream, UdpSocket},
+    io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional},
+    net::{TcpListener, TcpStream, UdpSocket},
+    sync::Mutex,
 };
 
-/// Секция `[wake]` общего config.toml (структура зеркалит ai-gateway::config::WakeConfig).
+/// Минимальный интервал между повторными отправками Magic Packet при шторме запросов.
+const WOL_COOLDOWN: Duration = Duration::from_secs(5);
+
 #[derive(Debug, Deserialize)]
 struct WakeSection {
     mac: String,
@@ -81,7 +87,12 @@ fn d_listen_port() -> u16 {
     11440
 }
 
-/// Magic Packet: 0xFFFFFFFFFF + MAC, повторённый 16 раз.
+struct WakeState {
+    cfg: WakeSection,
+    mac_bytes: [u8; 6],
+    last_wol_sent: Mutex<Option<Instant>>,
+}
+/// Magic Packet: 0xFFFFFFFFFFFF + MAC, повторённый 16 раз.
 fn magic_packet(mac: &[u8; 6]) -> Vec<u8> {
     let mut pkt = vec![0xFFu8; 6];
     for _ in 0..16 {
@@ -103,7 +114,7 @@ fn parse_mac(mac: &str) -> Result<[u8; 6], String> {
     Ok(out)
 }
 
-/// GET /health примитивным HTTP/1.0 по TCP; true при 2xx.
+/// GET /health по TCP; true при 2xx.
 async fn gateway_alive(cfg: &WakeSection) -> bool {
     let addr = format!("{}:{}", cfg.gateway_host, cfg.gateway_port);
     let timeout = Duration::from_millis(cfg.health_probe_timeout_ms.max(1));
@@ -114,7 +125,6 @@ async fn gateway_alive(cfg: &WakeSection) -> bool {
         "GET {} HTTP/1.0\r\nHost: {addr}\r\nConnection: close\r\n\r\n",
         cfg.health_endpoint
     );
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     if tokio::time::timeout(timeout, stream.write_all(req.as_bytes()))
         .await
         .is_err()
@@ -130,28 +140,37 @@ async fn gateway_alive(cfg: &WakeSection) -> bool {
     head.starts_with(b"HTTP/1.1 2") || head.starts_with(b"HTTP/1.0 2")
 }
 
-async fn send_wol(cfg: &WakeSection, mac: &[u8; 6]) -> Result<(), String> {
+/// Отправить Magic Packet с дедупликацией (не чаще 1 раза в `WOL_COOLDOWN`).
+async fn send_wol_coalesced(state: &WakeState) -> Result<(), String> {
+    let mut guard = state.last_wol_sent.lock().await;
+    if let Some(last) = *guard
+        && last.elapsed() < WOL_COOLDOWN
+    {
+        return Ok(());
+    }
     let sock = UdpSocket::bind("0.0.0.0:0")
         .await
         .map_err(|e| e.to_string())?;
     sock.set_broadcast(true).ok();
-    let dst = format!("{}:{}", cfg.broadcast_host, cfg.wake_port);
+    let dst = format!("{}:{}", state.cfg.broadcast_host, state.cfg.wake_port);
     sock.writable().await.map_err(|e| e.to_string())?;
-    sock.send_to(&magic_packet(mac), &dst)
+    sock.send_to(&magic_packet(&state.mac_bytes), &dst)
         .await
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    *guard = Some(Instant::now());
+    Ok(())
 }
 
-async fn handle_client(mut client: TcpStream, cfg: &WakeSection) -> Result<(), String> {
-    if !gateway_alive(cfg).await {
-        send_wol(cfg, &parse_mac(&cfg.mac)?).await?;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(cfg.wake_timeout_sec);
-        let poll = Duration::from_millis(cfg.wake_poll_interval_ms.max(50));
+async fn handle_client(mut client: TcpStream, state: &WakeState) -> Result<(), String> {
+    if !gateway_alive(&state.cfg).await {
+        send_wol_coalesced(state).await?;
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_secs(state.cfg.wake_timeout_sec);
+        let poll = Duration::from_millis(state.cfg.wake_poll_interval_ms.max(50));
         let mut woke = false;
         while tokio::time::Instant::now() < deadline {
             tokio::time::sleep(poll).await;
-            if gateway_alive(cfg).await {
+            if gateway_alive(&state.cfg).await {
                 woke = true;
                 break;
             }
@@ -159,18 +178,16 @@ async fn handle_client(mut client: TcpStream, cfg: &WakeSection) -> Result<(), S
         if !woke {
             let body = format!(
                 "HTTP/1.1 504 Gateway Timeout\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{{\"error\":{{\"message\":\"LLM-сервер не проснулся за {} с\",\"type\":\"wake_timeout\",\"code\":504}}}}",
-                cfg.wake_timeout_sec
+                state.cfg.wake_timeout_sec
             );
-            use tokio::io::AsyncWriteExt;
             let _ = client.write_all(body.as_bytes()).await;
             return Err("wake timeout".into());
         }
     }
-    let upstream_addr = format!("{}:{}", cfg.gateway_host, cfg.gateway_port);
+    let upstream_addr = format!("{}:{}", state.cfg.gateway_host, state.cfg.gateway_port);
     let mut upstream = TcpStream::connect(&upstream_addr)
         .await
         .map_err(|e| format!("connect {upstream_addr}: {e}"))?;
-    // Прозрачное двунаправленное копирование исходного HTTP-запроса.
     let _ = copy_bidirectional(&mut client, &mut upstream).await;
     Ok(())
 }
@@ -183,20 +200,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let raw = std::fs::read_to_string(PathBuf::from(&config_path))
         .map_err(|e| format!("не прочитать '{config_path}': {e}"))?;
     let cfg: Config = toml::from_str(&raw).map_err(|e| format!("разбор конфига: {e}"))?;
-    let cfg = std::sync::Arc::new(cfg.wake);
-    parse_mac(&cfg.mac)?;
+    let mac_bytes = parse_mac(&cfg.wake.mac)?;
+    let listen = format!("{}:{}", cfg.wake.listen_host, cfg.wake.listen_port);
+    let target = cfg.wake.gateway_host.clone();
+    let mac_str = cfg.wake.mac.clone();
 
-    let listen = format!("{}:{}", cfg.listen_host, cfg.listen_port);
-    let listener = tokio::net::TcpListener::bind(&listen).await?;
-    eprintln!(
-        "ai-wake-proxy слушает {listen}, будит {} (MAC {})",
-        cfg.gateway_host, cfg.mac
-    );
+    let state = Arc::new(WakeState {
+        cfg: cfg.wake,
+        mac_bytes,
+        last_wol_sent: Mutex::new(None),
+    });
+
+    let listener = TcpListener::bind(&listen).await?;
+    eprintln!("ai-wake-proxy слушает {listen}, будит {target} (MAC {mac_str})");
     loop {
         let (client, peer) = listener.accept().await?;
-        let cfg = std::sync::Arc::clone(&cfg);
+        let state = Arc::clone(&state);
         tokio::spawn(async move {
-            if let Err(e) = handle_client(client, &cfg).await {
+            if let Err(e) = handle_client(client, &state).await {
                 eprintln!("wake-proxy: {peer}: {e}");
             }
         });
