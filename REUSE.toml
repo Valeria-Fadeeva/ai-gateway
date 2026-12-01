@@ -19,6 +19,18 @@ path = [
     "crates/ai-wake-proxy/Cargo.toml",
     "deploy/ai-gateway.service",
     "deploy/ai-wake-proxy.service",
+    "docs/AI_GATEWAY_UPGRADE_SPEC.md",
+    "docs/PROMPT_FOR_QWEN_AI_GATEWAY.md",
+    "docs/ai-gateway-ADDONS-SPEC.md",
+    "packaging/00_make.sh",
+    "packaging/01_sign.sh",
+    "packaging/04_install.sh",
+    "packaging/50-ai-gateway-suspend.rules",
+    "packaging/PKGBUILD",
+    "packaging/ai-gateway.sysusers",
+    "packaging/ai-gateway.tmpfiles",
+    "setup_workspace.sh",
+    "systemd/ai-gateway.service",
 ]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2026 Valeria Fadeeva <valeria.fadeeva.me+melawy@gmail.com>"

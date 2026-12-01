@@ -39,9 +39,9 @@ models_hint = ["Qwen3.8-Flash-Next"]
 probe_timeout_ms = 300
 
 [router]
-fast_model = "gemma 4 26b"
+fast_model = "gemma 4 26b a4b"
 heavy_model = "qwen 3.8 flash next"
-classifier_model = "gemma 4 26b"
+classifier_model = "gemma 4 26b a4b"
 classify_timeout_sec = 10
 
 # Разграничение контуров доверия и встроенный Input/Output Firewall
@@ -51,6 +51,25 @@ enabled = true
 default_trust_tier = "internal_service"
 # Отключать ли Stream Guard для TrustedDev (по умолчанию false — защита от NaN-кашки включена для всех)
 bypass_stream_guard_for_trusted = false
+# Требовать Authorization: Bearer <ключ> от каждого запроса (false — только IP-эвристика аудита)
+require_api_key = true
+
+# API-ключи с привязкой к контурам доверия; токены — в EnvironmentFile, НЕ в Git.
+# Пример: /etc/ai-gateway/secrets.env -> AI_GW_KEY_DEV=... (см. systemd unit)
+[[firewall.api_keys]]
+name = "omp-dev"
+token_env = "AI_GW_KEY_DEV"
+trust_tier = "trusted_dev"
+
+[[firewall.api_keys]]
+name = "doc-indexer"
+token_env = "AI_GW_KEY_INTERNAL"
+trust_tier = "internal_service"
+
+[[firewall.api_keys]]
+name = "persona-web"
+token_env = "AI_GW_KEY_PERSONA"
+trust_tier = "untrusted_persona"
 
 # Контур 1: Доверенный разработчик и локальные агенты (omp, cli, cargo)
 [firewall.tiers.trusted_dev]
@@ -67,7 +86,7 @@ record_to_training_dataset = true
 [firewall.tiers.internal_service]
 allow_auto_routing = true
 allow_tool_calls = true
-allowed_models = ["gemma 4 26b", "qwen 3.8 flash next", "auto"]
+allowed_models = ["gemma 4 26b a4b", "qwen 3.8 flash next", "auto"]
 enable_input_guard = false
 enable_output_dlp = false
 max_prompt_chars = 131072
@@ -79,7 +98,7 @@ record_to_training_dataset = false
 # Запрещаем авто-переключение на тяжёлую модель и вызов инструментов самой моделью
 allow_auto_routing = false
 allow_tool_calls = false
-allowed_models = ["WaifuGemma4-26b-a4b-v1.i1-Q4_K_M.gguf", "gemma 4 26b"]
+allowed_models = ["WaifuGemma4-26b-a4b-v1.i1-Q4_K_M.gguf", "gemma 4 26b a4b"]
 # Обязательная двусторонняя фильтрация (Input Guard + Output DLP)
 enable_input_guard = true
 enable_output_dlp = true
@@ -89,6 +108,14 @@ max_prompt_chars = 16384
 max_concurrent_requests = 2
 # Разделяем датасет: диалоги персоны пишем в БД с меткой untrusted_persona (или исключаем из dev-экспорта)
 record_to_training_dataset = false
+
+[embeddings]
+enabled = true
+host = "127.0.0.1"
+port = 8081
+endpoint = "/v1/embeddings"
+model_name = "bge-large-en-v1.5-f16.gguf"
+timeout_sec = 30
 
 [power]
 idle_timeout_sec = 900

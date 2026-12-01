@@ -19,7 +19,7 @@ use std::{
 
 use ai_gateway::{
     audit::{self, AuditRecord},
-    config::{Config, FirewallConfig, GatewayConfig, TrustTier},
+    config::{Config, EmbeddingsConfig, FirewallConfig, GatewayConfig, TrustTier},
     discovery::ServiceDiscovery,
     firewall,
     power::PowerManager,
@@ -94,6 +94,7 @@ struct AppState {
     discovery: Mutex<ServiceDiscovery>,
     router: Router,
     firewall: FirewallConfig,
+    embeddings: EmbeddingsConfig,
     semaphores: TierSemaphores,
     power: Arc<PowerManager>,
     telemetry: telemetry::TelemetryHandle,
@@ -230,6 +231,49 @@ fn log_audit(
     info!("audit: {}", serde_json::to_string(&rec).unwrap_or_default());
 }
 
+/// Контур доверия по `Authorization: Bearer <ключ>`: совпавший ключ бьёт
+/// по приоритету поверх IP-эвристики аудита. `None` — ключа нет, идём к эвристике.
+fn resolve_auth_tier(
+    headers: &HeaderMap,
+    fw: &FirewallConfig,
+) -> Result<Option<(TrustTier, String)>, ApiError> {
+    let token = headers
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| {
+            let (prefix, rest) = v.split_once(char::is_whitespace)?;
+            if prefix.eq_ignore_ascii_case("bearer") {
+                Some(rest.trim())
+            } else {
+                None
+            }
+        });
+    match token {
+        Some(tok) => match fw.api_keys.iter().find(|k| {
+            k.resolve_token()
+                .is_some_and(|t| !t.trim().is_empty() && t == tok)
+        }) {
+            Some(key) => Ok(Some((key.trust_tier, key.name.clone()))),
+            None => Err(api_error(
+                StatusCode::UNAUTHORIZED,
+                "неверный API-ключ",
+                "invalid_api_key",
+            )),
+        },
+        None => {
+            if fw.require_api_key {
+                Err(api_error(
+                    StatusCode::UNAUTHORIZED,
+                    "требуется заголовок Authorization: Bearer <ключ>",
+                    "missing_api_key",
+                ))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
 async fn health() -> Json<Value> {
     Json(json!({"status": "ok"}))
 }
@@ -273,6 +317,7 @@ async fn chat(
         .get(axum::http::header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
+    let auth = resolve_auth_tier(&headers, &st.firewall)?;
     let trust_header = headers
         .get("x-trust-tier")
         .and_then(|v| v.to_str().ok())
@@ -298,7 +343,16 @@ async fn chat(
         st.firewall.default_trust_tier,
     )
     .await;
-    let tier = identity.trust_tier;
+    // Контур из API-ключа имеет высший приоритет над IP-эвристикой аудита.
+    let tier = auth
+        .as_ref()
+        .map(|(t, _)| *t)
+        .unwrap_or(identity.trust_tier);
+    let client_type = identity.client_type.as_str().to_string();
+    let client_name = auth
+        .as_ref()
+        .map(|(_, n)| n.clone())
+        .or_else(|| identity.name.clone());
     let policy = st.firewall.policy_for(tier);
 
     // Ограничение параллельных слотов для текущего контура.
@@ -329,8 +383,8 @@ async fn chat(
         st.telemetry.metric(MetricRow {
             timestamp: now_iso(),
             client_ip: peer.ip().to_string(),
-            client_type: identity.client_type.as_str().to_string(),
-            client_name: identity.name.clone(),
+            client_type: client_type.clone(),
+            client_name: client_name.clone(),
             trust_tier: tier.as_str().to_string(),
             requested_model: requested.clone(),
             resolved_model: None,
@@ -471,8 +525,8 @@ async fn chat(
             st.telemetry.metric(MetricRow {
                 timestamp: now_iso(),
                 client_ip: peer.ip().to_string(),
-                client_type: identity.client_type.as_str().to_string(),
-                client_name: identity.name.clone(),
+                client_type: client_type.clone(),
+                client_name: client_name.clone(),
                 trust_tier: tier.as_str().to_string(),
                 requested_model: requested.clone(),
                 resolved_model: Some(route.model_id.clone()),
@@ -520,8 +574,8 @@ async fn chat(
         st.telemetry.metric(MetricRow {
             timestamp: now_iso(),
             client_ip: peer.ip().to_string(),
-            client_type: identity.client_type.as_str().to_string(),
-            client_name: identity.name.clone(),
+            client_type: client_type.clone(),
+            client_name: client_name.clone(),
             trust_tier: tier.as_str().to_string(),
             requested_model: requested.clone(),
             resolved_model: Some(route.model_id.clone()),
@@ -577,8 +631,8 @@ async fn chat(
         st.telemetry.metric(MetricRow {
             timestamp: now_iso(),
             client_ip: peer.ip().to_string(),
-            client_type: identity.client_type.as_str().to_string(),
-            client_name: identity.name.clone(),
+            client_type: client_type.clone(),
+            client_name: client_name.clone(),
             trust_tier: tier.as_str().to_string(),
             requested_model: requested.clone(),
             resolved_model: Some(route.model_id.clone()),
@@ -687,8 +741,8 @@ async fn chat(
         telemetry.metric(MetricRow {
             timestamp: now_iso(),
             client_ip: peer.ip().to_string(),
-            client_type: identity.client_type.as_str().to_string(),
-            client_name: identity.name.clone(),
+            client_type: client_type.clone(),
+            client_name: client_name.clone(),
             trust_tier: tier.as_str().to_string(),
             requested_model: requested.clone(),
             resolved_model: Some(model_id.clone()),
@@ -737,6 +791,184 @@ async fn chat(
     Ok(response)
 }
 
+/// Прокси `POST /v1/embeddings`: держит `PowerManager` занятым на всё время
+/// генерации, доступ только `trusted_dev` / `internal_service`.
+async fn embeddings(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(mut body): Json<Value>,
+) -> Result<Response, ApiError> {
+    let started = Instant::now();
+    let _active = st.power.begin();
+
+    let user_agent = headers
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let requested = body
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    let auth = resolve_auth_tier(&headers, &st.firewall)?;
+    let trust_header = headers
+        .get("x-trust-tier")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let identity = audit::identify(
+        st.docker_http.clone(),
+        st.gateway_port,
+        peer,
+        trust_header,
+        st.firewall.default_trust_tier,
+    )
+    .await;
+    let tier = auth
+        .as_ref()
+        .map(|(t, _)| *t)
+        .unwrap_or(identity.trust_tier);
+    let client_type = identity.client_type.as_str().to_string();
+    let client_name = auth
+        .as_ref()
+        .map(|(_, n)| n.clone())
+        .or_else(|| identity.name.clone());
+
+    if st.firewall.enabled && tier == TrustTier::UntrustedPersona {
+        log_audit(
+            &peer,
+            &user_agent,
+            tier,
+            &requested,
+            None,
+            started,
+            "forbidden",
+        );
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "эмбеддинги доступны только контурам trusted_dev и internal_service",
+            "policy_violation",
+        ));
+    }
+
+    let _tier_permit = st
+        .semaphores
+        .for_tier(tier)
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| {
+            api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "семафор закрыт",
+                "internal",
+            )
+        })?;
+
+    if !st.embeddings.enabled {
+        return Err(api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "прокси эмбеддингов отключён (embeddings.enabled = false)",
+            "embeddings_disabled",
+        ));
+    }
+
+    let model_used = {
+        let cur = body
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if cur.is_empty() {
+            st.embeddings.model_name.clone()
+        } else {
+            cur
+        }
+    };
+    body["model"] = Value::String(model_used.clone());
+
+    let url = st.embeddings.url();
+    let mut req = st
+        .http
+        .post(&url)
+        .json(&body)
+        .timeout(Duration::from_secs(st.embeddings.timeout_sec.max(1)));
+    if let Some(auth_hdr) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        req = req.header(AUTHORIZATION, auth_hdr);
+    }
+    let resp = req.send().await.map_err(|e| {
+        st.telemetry.metric(MetricRow {
+            timestamp: now_iso(),
+            client_ip: peer.ip().to_string(),
+            client_type: client_type.clone(),
+            client_name: client_name.clone(),
+            trust_tier: tier.as_str().to_string(),
+            requested_model: requested.clone(),
+            resolved_model: Some(model_used.clone()),
+            backend_port: Some(st.embeddings.port),
+            prompt_tokens: None,
+            completion_tokens: None,
+            ttft_ms: Some(started.elapsed().as_millis() as u64),
+            prefill_tps: None,
+            decode_tps: None,
+            status: MetricStatus::BackendError,
+        });
+        log_audit(
+            &peer,
+            &user_agent,
+            tier,
+            &requested,
+            Some(&model_used),
+            started,
+            "backend_error",
+        );
+        api_error(
+            StatusCode::BAD_GATEWAY,
+            format!("бэкенд эмбеддингов {url}: {e}"),
+            "backend_error",
+        )
+    })?;
+
+    let http_status = resp.status();
+    let payload: Value = resp.json().await.unwrap_or_else(|_| {
+        json!({"error": {"message": "бэкенд эмбеддингов вернул не-JSON", "type": "backend_error"}})
+    });
+    let ok = http_status.is_success();
+    let status = if ok {
+        MetricStatus::Ok
+    } else {
+        MetricStatus::BackendError
+    };
+    st.telemetry.metric(MetricRow {
+        timestamp: now_iso(),
+        client_ip: peer.ip().to_string(),
+        client_type,
+        client_name,
+        trust_tier: tier.as_str().to_string(),
+        requested_model: requested.clone(),
+        resolved_model: Some(model_used.clone()),
+        backend_port: Some(st.embeddings.port),
+        prompt_tokens: extract_timings(&payload).0,
+        completion_tokens: None,
+        ttft_ms: Some(started.elapsed().as_millis() as u64),
+        prefill_tps: None,
+        decode_tps: None,
+        status,
+    });
+    log_audit(
+        &peer,
+        &user_agent,
+        tier,
+        &requested,
+        Some(&model_used),
+        started,
+        status.as_str(),
+    );
+    Ok((http_status, Json(payload)).into_response())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
@@ -763,6 +995,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         discovery: Mutex::new(ServiceDiscovery::new(&config.backends)),
         router: Router::new(&config.router),
         firewall: config.firewall.clone(),
+        embeddings: config.embeddings.clone(),
         semaphores,
         power: Arc::new(PowerManager::new(
             config.power.idle_timeout_sec,
@@ -803,6 +1036,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/status", get(status))
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat))
+        .route("/v1/embeddings", post(embeddings))
         .with_state(state);
 
     let addrs = tokio::net::lookup_host((config.gateway.host.as_str(), config.gateway.port))

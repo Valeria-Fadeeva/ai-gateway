@@ -16,6 +16,8 @@ RestartSec=3s
 
 # Логирование и окружение
 Environment="RUST_LOG=info"
+# API-ключи ([[firewall.api_keys]] token_env); минус — сервис стартует и без файла
+EnvironmentFile=-/etc/ai-gateway/secrets.env
 
 # Изоляция и защита периметра (с сохранением доступа к D-Bus, /proc и docker.sock)
 NoNewPrivileges=yes

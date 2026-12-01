@@ -23,6 +23,8 @@ pub struct Config {
     pub firewall: FirewallConfig,
     #[serde(default)]
     pub power: PowerConfig,
+    #[serde(default)]
+    pub embeddings: EmbeddingsConfig,
     /// Используется `ai-wake-proxy` на внешнем узле; разбирается здесь для валидации.
     #[serde(default)]
     pub wake: WakeConfig,
@@ -224,8 +226,52 @@ pub struct FirewallConfig {
     pub default_trust_tier: TrustTier,
     #[serde(default)]
     pub bypass_stream_guard_for_trusted: bool,
+    /// Требовать `Authorization: Bearer <ключ>` от каждого запроса
+    /// (по умолчанию false — обратная совместимость с IP-эвристикой).
+    #[serde(default)]
+    pub require_api_key: bool,
+    /// API-ключи с привязкой к контурам доверия; токены — из env, не из Git.
+    #[serde(default)]
+    pub api_keys: Vec<ApiKeyConfig>,
     #[serde(default)]
     pub tiers: FirewallTiers,
+}
+
+/// API-ключ Bearer с привязкой к контуру доверия (`[[firewall.api_keys]]`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiKeyConfig {
+    /// Имя клиента для аудита и телеметрии (`omp-dev`, `persona-web`, ...).
+    pub name: String,
+    /// Имя переменной окружения с токеном (`AI_GW_KEY_DEV`) — секрет вне Git.
+    #[serde(default)]
+    pub token_env: Option<String>,
+    /// Прямой токен для локальных тестов; env имеет приоритет.
+    #[serde(default)]
+    pub token: Option<String>,
+    pub trust_tier: TrustTier,
+}
+
+impl ApiKeyConfig {
+    /// Живой токен ключа: сначала `token_env` (если непустая), иначе `token`.
+    pub fn resolve_token(&self) -> Option<String> {
+        self.token_env
+            .as_deref()
+            .and_then(|env_name| std::env::var(env_name).ok())
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| self.token.clone())
+    }
+
+    /// Ключ настроен: имеет непустое имя и источник токена (env или прямой).
+    /// Статическая проверка — env может появиться только к моменту запуска.
+    pub fn is_configured(&self) -> bool {
+        !self.name.trim().is_empty()
+            && (self
+                .token_env
+                .as_deref()
+                .is_some_and(|e| !e.trim().is_empty())
+                || self.token.as_deref().is_some_and(|t| !t.trim().is_empty()))
+    }
 }
 
 fn default_trust_tier() -> TrustTier {
@@ -238,6 +284,8 @@ impl Default for FirewallConfig {
             enabled: true,
             default_trust_tier: default_trust_tier(),
             bypass_stream_guard_for_trusted: false,
+            require_api_key: false,
+            api_keys: Vec::new(),
             tiers: FirewallTiers::default(),
         }
     }
@@ -273,6 +321,19 @@ impl Default for FirewallTiers {
             untrusted_persona: TierPolicy::default_untrusted_persona(),
         }
     }
+}
+
+/// Нечувствительное к разделителям (пробел/дефис/подчёркивание) вхождение
+/// подстроки: «qwen 3.8 flash next» разрешает полный id шардов вида
+/// `Qwen3.8-Flash-Next-00001-of-00002-F16.gguf`.
+fn normalized_contains(haystack: &str, needle: &str) -> bool {
+    let norm = |s: &str| -> String {
+        s.chars()
+            .filter(|c| !matches!(c, ' ' | '-' | '_'))
+            .collect()
+    };
+    let n = norm(needle);
+    !n.is_empty() && norm(haystack).contains(&n)
 }
 
 /// Правила доступа, лимиты и фильтры для одного уровня доверия.
@@ -354,7 +415,11 @@ impl TierPolicy {
         let res_lower = resolved.map(|r| r.trim().to_ascii_lowercase());
         self.allowed_models.iter().any(|allowed| {
             let a = allowed.trim().to_ascii_lowercase();
-            a == req_lower || res_lower.as_deref() == Some(a.as_str())
+            a == req_lower
+                || res_lower.as_deref() == Some(a.as_str())
+                || res_lower
+                    .as_deref()
+                    .is_some_and(|r| normalized_contains(r, &a))
         })
     }
 }
@@ -380,6 +445,72 @@ impl Default for PowerConfig {
             idle_timeout_sec: default_idle_timeout_sec(),
             suspend_enabled: default_suspend_enabled(),
         }
+    }
+}
+
+/// Прокси `POST /v1/embeddings` на отдельный llama.cpp-сервис эмбеддингов
+/// (`[embeddings]`, по контракту bge-large-en-v1.5 на 8081).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmbeddingsConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_embeddings_host")]
+    pub host: String,
+    #[serde(default = "default_embeddings_port")]
+    pub port: u16,
+    #[serde(default = "default_embeddings_endpoint")]
+    pub endpoint: String,
+    /// Модель подставляется в запрос, если клиент её не указал.
+    #[serde(default = "default_embeddings_model")]
+    pub model_name: String,
+    /// Таймаут проксируемого POST-запроса.
+    #[serde(default = "default_embeddings_timeout_sec")]
+    pub timeout_sec: u64,
+}
+
+fn default_embeddings_host() -> String {
+    "127.0.0.1".into()
+}
+
+fn default_embeddings_port() -> u16 {
+    8081
+}
+
+fn default_embeddings_endpoint() -> String {
+    "/v1/embeddings".into()
+}
+
+fn default_embeddings_model() -> String {
+    "bge-large-en-v1.5-f16.gguf".into()
+}
+
+fn default_embeddings_timeout_sec() -> u64 {
+    30
+}
+
+impl Default for EmbeddingsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            host: default_embeddings_host(),
+            port: default_embeddings_port(),
+            endpoint: default_embeddings_endpoint(),
+            model_name: default_embeddings_model(),
+            timeout_sec: default_embeddings_timeout_sec(),
+        }
+    }
+}
+
+impl EmbeddingsConfig {
+    /// Полный URL вызова только в момент HTTP-запроса; кривой endpoint → корень.
+    pub fn url(&self) -> String {
+        let ep = if self.endpoint.starts_with('/') {
+            self.endpoint.as_str()
+        } else {
+            "/"
+        };
+        format!("http://{}:{}{}", self.host, self.port, ep)
     }
 }
 #[derive(Debug, Clone, Deserialize)]
@@ -529,6 +660,26 @@ impl Config {
                 }
             }
         }
+        if self.embeddings.enabled {
+            if self.embeddings.port == 0 {
+                return Err("embeddings.port равен нулю".into());
+            }
+            if !self.embeddings.endpoint.starts_with('/') {
+                return Err("embeddings.endpoint должен начинаться с '/'".into());
+            }
+        }
+        if self.firewall.require_api_key
+            && !self
+                .firewall
+                .api_keys
+                .iter()
+                .any(ApiKeyConfig::is_configured)
+        {
+            return Err(
+                "firewall.require_api_key = true, но ни один [[firewall.api_keys]] не имеет токена"
+                    .into(),
+            );
+        }
         if !self.wake.mac.is_empty() {
             parse_mac(&self.wake.mac)?;
         }
@@ -614,5 +765,86 @@ record_to_training_dataset = false
         assert_eq!(cfg.gateway.port, 11440);
         assert!(!cfg.backends.is_empty());
         assert!((1..=65535).contains(&cfg.wake.listen_port));
+    }
+
+    #[test]
+    fn embeddings_defaults_and_url() {
+        let cfg: Config = toml::from_str(
+            "[gateway]\nhost=\"127.0.0.1\"\nport=11440\n[[backends]]\nname=\"x\"\nhost=\"127.0.0.1\"\nport=11441\n",
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+        assert!(cfg.embeddings.enabled);
+        assert_eq!(cfg.embeddings.port, 8081);
+        assert_eq!(cfg.embeddings.model_name, "bge-large-en-v1.5-f16.gguf");
+        assert_eq!(cfg.embeddings.url(), "http://127.0.0.1:8081/v1/embeddings");
+
+        // endpoint без ведущего '/' валидация отвергает
+        let bad: Config = toml::from_str(
+            "[gateway]\nhost=\"127.0.0.1\"\nport=11440\n[[backends]]\nname=\"x\"\nhost=\"127.0.0.1\"\nport=11441\n[embeddings]\nhost=\"10.0.0.5\"\nport=9000\nendpoint=\"v1/embeddings\"\n",
+        )
+        .unwrap();
+        assert!(bad.validate().is_err());
+        assert_eq!(bad.embeddings.url(), "http://10.0.0.5:9000/");
+    }
+
+    #[test]
+    fn api_keys_env_priority_and_validate() {
+        // Имя переменной уникально для изоляции от параллельных тестов.
+        unsafe {
+            std::env::set_var("AI_GW_TEST_KEY_ENV", "secret-from-env");
+        }
+        let toml_str = r#"
+[gateway]
+host = "127.0.0.1"
+port = 11440
+[[backends]]
+name = "x"
+host = "127.0.0.1"
+port = 11441
+[firewall]
+require_api_key = true
+[[firewall.api_keys]]
+name = "omp-dev"
+token_env = "AI_GW_TEST_KEY_ENV"
+trust_tier = "trusted_dev"
+[[firewall.api_keys]]
+name = "persona-web"
+token = "inline-token"
+trust_tier = "untrusted_persona"
+"#;
+        let cfg: Config = toml::from_str(toml_str).unwrap();
+        cfg.validate().unwrap();
+        assert!(cfg.firewall.require_api_key);
+        assert_eq!(cfg.firewall.api_keys.len(), 2);
+        let dev = &cfg.firewall.api_keys[0];
+        assert_eq!(dev.resolve_token().as_deref(), Some("secret-from-env"));
+        assert_eq!(dev.trust_tier, TrustTier::TrustedDev);
+        assert_eq!(
+            cfg.firewall.api_keys[1].resolve_token().as_deref(),
+            Some("inline-token")
+        );
+
+        // require_api_key без единого настроенного ключа — ошибка валидации
+        let bare: Config = toml::from_str(
+            "[gateway]\nhost=\"127.0.0.1\"\nport=11440\n[[backends]]\nname=\"x\"\nhost=\"127.0.0.1\"\nport=11441\n[firewall]\nrequire_api_key=true\n",
+        )
+        .unwrap();
+        assert!(bare.validate().is_err());
+    }
+
+    #[test]
+    fn model_allowed_by_normalized_substring() {
+        let policy = TierPolicy::default_internal_service();
+        // Полный id шарда разрешается человекочитающей подсказкой контура
+        assert!(policy.is_model_allowed(
+            "qwen 3.8 flash next",
+            Some("Qwen3.8-Flash-Next-00001-of-00002-F16.gguf")
+        ));
+        assert!(!policy.is_model_allowed("llama 3.2", Some("Llama-3.2-3B-Instruct.gguf")));
+        // WaifuGemma содержит разрешённую "gemma 4 26b" как подстроку
+        assert!(
+            policy.is_model_allowed("gemma 4 26b", Some("WaifuGemma4-26b-a4b-v1.i1-Q4_K_M.gguf"))
+        );
     }
 }
