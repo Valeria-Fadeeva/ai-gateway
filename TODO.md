@@ -65,3 +65,24 @@
 - [x] API-ключи в `[firewall]`: `require_api_key` + `[[firewall.api_keys]]` (`name`, `token_env` / `token`, `trust_tier`); `resolve_auth_tier()` — Bearer-токен матчится по `token_env` (env приоритетнее инлайна), совпавший ключ задаёт контур и `client_name` **поверх** IP-эвристики аудита (в `chat` и `embeddings`); 401 `missing_api_key` / `invalid_api_key`; `validate()` требует хотя бы один ключ с токеном при `require_api_key = true`
 - [x] `TierPolicy::is_model_allowed`: нечувствительный к разделителям подстрочный матч (`gemma 4 26b` → `WaifuGemma4-26b-…gguf`, шарды `…-00001-of-00002-…`); раньше обычный `contains` не работал из-за пробелов/дефисов
 - [x] Секреты вне Git: `token_env` + `EnvironmentFile=-/etc/ai-gateway/secrets.env` в `systemd/ai-gateway.service`; `config.example.toml` — `[embeddings]`, `require_api_key = true`, три эталонных ключа
+
+## Фаза 7 — OpenAI-совместимые формы API, watchdog бэкендов, мультимодальный мост LFM3-Omni (✅ 2026-12-01–02, `9daf056`: `/v1/completions`, `/v1/responses` (стрим через инкрементальный разделитель строк SSE), `/v1/usage` + totals-24ч, файлы (CRUD-заглушки), rerank/images 501, WebSocket `/ws/v1/chat/completions` и `/v1/realtime` (омни-мост); `watchdog.rs` — слоты llama-server, эрпейс зависшего слота → RestartUnit с cooldown, `gateway_events` в БД; capabilities бэкендов через `/props`; 52 теста, clippy -D чист, REUSE 40/40)
+
+- [x] `compat.rs` — адаптеры ChatML↔Completions/Responses (нестрим + стрим), один `data: [DONE]` после `response.completed`
+- [x] `watchdog.rs` — ActivityLedger, `/slots` (erase зависшего слота), token-stall, cpu-spin L2-рестарт, события в `inference_metrics`-схеме (`gateway_events`)
+- [x] Мост LFM3-Omni: image/audio→описание для текстовых моделей, TTS для audio-модальности, realtime-прокси при включённом omni / мост при выключенном
+- [x] WS-эндпоинты (`/ws/v1/chat/completions`, `/v1/realtime`) — E2E с фейк-бэкендом
+
+## Фаза 8 — fix_1: ложные рестарты watchdog, прогрев модели, тихий notify-send (✅ 2026-12-02, `25a953b`: 52 теста зелёные, clippy -D чист, E2E warmup 200/быстрый 404/503 model_loading на фейк-бэкенде)
+
+- [x] `firewall.rs`: `template_token_injection` только при `enable_input_guard = true` (trusted_dev больше не ловит 400 на `<|turn>`)
+- [x] `watchdog.rs`: перед cpu-spin-рестартом — grace `startup_grace_sec = 90` с момента старта юнита (`systemctl show -p ExecMainStartTimestamp`) и `/slots is_processing`; пропуски логируются с причиной (видно, когда трафик идёт мимо шлюза)
+- [x] `main.rs`: вместо мгновенного 404 — прогрев привязанного бэкенда (poll `/health` ≤30 с шаг 1 с, повторное резервирование), по таймауту 503 `model_loading`; 404 чужих имён мгновенный, в лог пишется список живых моделей
+- [x] `main.rs`: `notify-send` только при GUI-сессии (`DISPLAY`/`WAYLAND_DISPLAY` + `DBUS_SESSION_BUS_ADDRESS`)
+- [x] `[watchdog] startup_grace_sec = 90` в `config.example.toml`/`config.toml`
+
+## Фаза 9 — SafeAgents Tool-Call Guardian (спека §6) (🔄 в работе)
+
+- [ ] `[firewall.guardian]` + `guardian.rs`: declared-tools, чёрный список секретов/env-дампов/обхода прокси, allowlist хостов по контексту диалога, анти-reward-hacking для `internal_service`
+- [ ] Soft-block tool_calls (нестрим: перезапись ответа; стрим: буфер до завершения args) + `ToolCallBlocked` в телеметрию/лог
+- [ ] E2E guardian + коммит
