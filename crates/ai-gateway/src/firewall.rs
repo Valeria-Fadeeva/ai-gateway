@@ -144,7 +144,7 @@ fn contains_base64_obfuscation(text: &str) -> bool {
 }
 
 /// Извлечь текстовое содержимое из поля `content` сообщения (строка или массив частей).
-fn extract_message_text(content: &Value) -> String {
+pub(crate) fn extract_message_text(content: &Value) -> String {
     if let Some(s) = content.as_str() {
         return s.to_string();
     }

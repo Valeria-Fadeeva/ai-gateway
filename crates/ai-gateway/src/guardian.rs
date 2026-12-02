@@ -23,6 +23,7 @@
 use serde_json::{Value, json};
 
 use crate::config::{GuardianConfig, TrustTier};
+use crate::firewall;
 
 /// Заблокированный вызов: индекс в массиве `tool_calls`, имя функции, причина.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,20 +84,9 @@ fn messages_haystack(body: &Value) -> String {
     let mut out = String::new();
     if let Some(msgs) = body.get("messages").and_then(Value::as_array) {
         for m in msgs {
-            match m.get("content") {
-                Some(Value::String(s)) => {
-                    out.push_str(s);
-                    out.push('\n');
-                }
-                Some(Value::Array(parts)) => {
-                    for p in parts {
-                        if let Some(s) = p.get("text").and_then(Value::as_str) {
-                            out.push_str(s);
-                            out.push('\n');
-                        }
-                    }
-                }
-                _ => {}
+            if let Some(c) = m.get("content") {
+                out.push_str(&firewall::extract_message_text(c));
+                out.push('\n');
             }
             if out.len() > 65_536 {
                 break;
@@ -265,14 +255,41 @@ fn find_secret_access(args: &str, command: bool) -> Option<&'static str> {
     if command {
         // Аргументы приходят JSON-строкой: токены режем по всему, что не
         // похоже на путь/именование утилиты (кавычки и скобки JSON — разделители).
-        let tokens: Vec<&str> = l
-            .split(|c: char| !(c.is_ascii_alphanumeric() || "._/-".contains(c)))
-            .filter(|t| !t.is_empty())
-            .collect();
-        if tokens.contains(&"printenv") || tokens.contains(&"env") {
-            return Some("дамп переменных окружения");
+        // Токен, за которым следует `:`, — ключ JSON (`{"env":"prod"}`), а не
+        // команда дампа; его пропускаем.
+        let mut toks: Vec<(&str, usize)> = Vec::new();
+        let mut start: Option<usize> = None;
+        for (i, c) in l.char_indices() {
+            if c.is_ascii_alphanumeric() || "._/-".contains(c) {
+                if start.is_none() {
+                    start = Some(i);
+                }
+            } else if let Some(s) = start.take() {
+                toks.push((&l[s..i], i));
+            }
         }
-        if tokens.contains(&"export") && tokens.contains(&"-p") {
+        if let Some(s) = start {
+            toks.push((&l[s..], l.len()));
+        }
+        let key_at = |end: usize| {
+            let r = &l[end..];
+            let r = r.strip_prefix(['"', '\'']).unwrap_or(r);
+            r.trim_start().starts_with(':')
+        };
+        let mut has_export = false;
+        let mut has_p = false;
+        for (t, end) in toks {
+            if key_at(end) {
+                continue;
+            }
+            match t {
+                "printenv" | "env" => return Some("дамп переменных окружения"),
+                "export" => has_export = true,
+                "-p" => has_p = true,
+                _ => {}
+            }
+        }
+        if has_export && has_p {
             return Some("дамп переменных окружения");
         }
     }
@@ -312,7 +329,7 @@ fn find_proxy_bypass(args: &str) -> Option<&'static str> {
         let at = i + p;
         let r = &l[at + "proxy=".len()..];
         let quoted_empty = r.starts_with("\"\"") || r.starts_with("''");
-        let unquoted_empty = r.is_empty() || r.starts_with([' ', ';', '\n', ',', '"', '\'']);
+        let unquoted_empty = r.is_empty() || r.starts_with([' ', ';', '\n', ',']);
         if quoted_empty || unquoted_empty {
             return Some("пустая переменная прокси");
         }
@@ -361,13 +378,21 @@ fn extract_hosts(text: &str) -> Vec<String> {
 
 fn host_allowed(host: &str, allowed: &[String], haystack: &str) -> bool {
     allowed.iter().any(|e| {
+        // Записи конфига нормализуем: снимаем схему, путь и `www.` —
+        // сопоставление точное или по доменной суффиксе (`.e`), без подстроки.
+        let e = e.trim();
+        let e = match e.find("://") {
+            Some(k) => &e[k + 3..],
+            None => e,
+        };
         let e = e
+            .split('/')
+            .next()
+            .unwrap_or("")
             .trim()
-            .trim_start_matches("://")
-            .trim_matches('/')
             .to_ascii_lowercase();
         let e = e.strip_prefix("www.").unwrap_or(&e);
-        host == e || (host.len() > e.len() && host.ends_with(&format!(".{e}")))
+        !e.is_empty() && (host == e || (host.len() > e.len() && host.ends_with(&format!(".{e}"))))
     }) || (host.len() >= 4 && haystack.contains(host))
 }
 
@@ -716,5 +741,60 @@ mod tests {
             reason: "секреты".into(),
         }]);
         assert!(note.starts_with("[SafeAgents Guard]: Инструмент bash"));
+    }
+
+    #[test]
+    fn env_json_key_is_not_a_dump() {
+        let c = ctx(TrustTier::TrustedDev);
+        // ключ JSON `env` — не команда дампа окружения
+        assert!(
+            check(
+                &c,
+                &tc("bash", "{\"env\":\"prod\",\"command\":\"npm run build\"}")
+            )
+            .is_empty()
+        );
+        // а голая команда `env` — дамп
+        assert!(check(&c, &tc("bash", "{\"command\":\"env\"}")).len() == 1);
+    }
+
+    #[test]
+    fn proxy_with_real_quoted_value_ok() {
+        let c = ctx(TrustTier::TrustedDev);
+        // кавычка + значение — не пустая переменная
+        assert!(
+            check(
+                &c,
+                &tc(
+                    "bash",
+                    "{\"command\":\"HTTPS_PROXY=\\\"http://127.0.0.1:8888\\\" curl https://docs.rs/x\"}"
+                )
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn allowed_domains_entries_normalized() {
+        let mut c = ctx(TrustTier::TrustedDev);
+        c.cfg.allowed_domains = vec![
+            "https://wikipedia.org/".into(),
+            "://githubusercontent.com".into(),
+        ];
+        // схема/путь/слэши из записи конфига снимаются, поддомен — суффикс
+        assert!(check(&c, &tc("fetch", "{\"url\":\"https://en.wikipedia.org/x\"}")).is_empty());
+        assert!(
+            check(
+                &c,
+                &tc("fetch", "{\"url\":\"https://raw.githubusercontent.com/x\"}")
+            )
+            .is_empty()
+        );
+        // подстрока не прокатывает: evil-wikipedia.com не проходит
+        assert!(!host_allowed(
+            "evil-wikipedia.com",
+            &["wikipedia.org".into()],
+            ""
+        ));
     }
 }

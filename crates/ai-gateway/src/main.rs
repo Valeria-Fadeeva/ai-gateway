@@ -241,6 +241,8 @@ async fn warmup_backends(st: &AppState, requested: &str) -> Warmup {
         disc.backends()
             .iter()
             .filter(|b| !b.healthy)
+            // Юнит остановлен пользователем — греть бессмысленно, fail fast.
+            .filter(|b| b.unit_active)
             .filter(|b| request_bound_to_backend(requested, b, &disc))
             .map(|b| b.config.health_url())
             .collect()
@@ -372,12 +374,14 @@ struct StreamState {
     /// финального события `response.completed`.
     usage: Option<Value>,
     /// Спека §6: Tool-Call Guardian для Chat-стрима. Пока `g_ctx` задан,
-    /// чанки с накапливающимися `delta.tool_calls` копятся в `g_held`
-    /// и не уходят клиенту, пока не накопится полный вызов и `finish_reason`.
-    g_ctx: Option<guardian::GuardianContext>,
+    /// байты начиная с первого признака `tool_calls` копятся в `g_buf`
+    /// и не уходят клиенту, пока не накопится полный вызов и `finish_reason`;
+    /// `data:`-события, разорванные по границе сетевых ридов, склеиваются
+    /// внутри буфера (`g_parsed` — граница уже разобранных целых строк).
+    g_ctx: Option<Arc<guardian::GuardianContext>>,
     g_acc: guardian::StreamTc,
-    g_held: Vec<Bytes>,
-    g_held_len: usize,
+    g_buf: Vec<u8>,
+    g_parsed: usize,
     /// Решения гардиана: `true` — вызовы заблокированы, всё после — тишина.
     g_blocked: bool,
     g_note: Option<String>,
@@ -1392,12 +1396,12 @@ async fn run_chat_request(
     // нестримовой ветке; их SSE переупаковывается целиком в другом конвейере).
     let guard_ctx =
         if st.firewall.enabled && st.firewall.guardian.enabled && matches!(shape, ApiShape::Chat) {
-            Some(guardian::build_context(
+            Some(Arc::new(guardian::build_context(
                 &body,
                 tier,
                 policy.allow_tool_calls,
                 &st.firewall.guardian,
-            ))
+            )))
         } else {
             None
         };
@@ -1411,8 +1415,8 @@ async fn run_chat_request(
         usage: None,
         g_ctx: guard_ctx,
         g_acc: guardian::StreamTc::default(),
-        g_held: Vec::new(),
-        g_held_len: 0,
+        g_buf: Vec::new(),
+        g_parsed: 0,
         g_blocked: false,
         g_note: None,
     }));
@@ -1442,13 +1446,28 @@ async fn run_chat_request(
                     let mut state = s.lock().unwrap_or_else(|e| e.into_inner());
                     let decoded = state.utf8.feed(&bytes);
                     if decoded.is_empty() {
-                        // Незавершённый многобайтовый символ: чат пропускаем
-                        // как есть, форматы-обёртки копят байты в SseLines.
-                        return Ok(if matches!(shape_l, ApiShape::Chat) {
-                            bytes
-                        } else {
-                            Bytes::new()
-                        });
+                        // Незавершённый многобайтовый символ: форматы-обёртки
+                        // копят байты в SseLines; чат пропускает как есть, но
+                        // при активном буфере гардиана байты-продолжение
+                        // принадлежат буферу, а не клиенту.
+                        if !matches!(shape_l, ApiShape::Chat) {
+                            return Ok(Bytes::new());
+                        }
+                        if state.g_ctx.is_some()
+                            && !state.g_blocked
+                            && !state.g_buf.is_empty()
+                        {
+                            if state.g_buf.len() + bytes.len() > GUARD_HELD_LIMIT {
+                                let buf = std::mem::take(&mut state.g_buf);
+                                state.g_parsed = 0;
+                                state.g_ctx = None;
+                                state.g_acc = guardian::StreamTc::default();
+                                return Ok(Bytes::from(buf));
+                            }
+                            state.g_buf.extend_from_slice(&bytes);
+                            return Ok(Bytes::new());
+                        }
+                        return Ok(bytes);
                     }
                     if state.first_token_ms.is_none() && decoded.contains("\"content\"") {
                         state.first_token_ms = Some(started.elapsed().as_millis() as u64);
@@ -1462,19 +1481,43 @@ async fn run_chat_request(
                     }
                     state.sse.feed(&decoded);
                     if matches!(shape_l, ApiShape::Chat) {
-                        // Спека §6.2: копим дельты tool_calls, пока не
-                        // накопится полный вызов с finish_reason.
+                        // Спека §6.2: копим чанки в склеенный буфер, пока не
+                        // накопится полный вызов с finish_reason. Решение
+                        // принимается по ЦЕЛЫМ `data:`-строкам буфера: событие,
+                        // разорванное по границе сетевых ридов, доказывается в
+                        // следующем чанке (g_parsed — куда буфер уже разобран).
                         if state.g_blocked {
                             return Ok(Bytes::new());
                         }
-                        if let Some(gctx) = state.g_ctx.clone()
-                            && (state.g_held_len > 0 || decoded.contains("\"tool_calls\""))
-                        {
+                        let trigger =
+                            !state.g_buf.is_empty() || decoded.contains("\"tool_calls\"");
+                        if trigger && let Some(gctx) = state.g_ctx.clone() {
+                            state.g_buf.extend_from_slice(&bytes);
+                            if state.g_buf.len() > GUARD_HELD_LIMIT {
+                                // Подозрительный поток разросся — отдаём как есть.
+                                let buf = std::mem::take(&mut state.g_buf);
+                                state.g_parsed = 0;
+                                state.g_ctx = None;
+                                state.g_acc = guardian::StreamTc::default();
+                                return Ok(Bytes::from(buf));
+                            }
+                            let end = state.g_buf.len();
+                            let mut pos = state.g_parsed;
                             let mut decided: Option<Bytes> = None;
-                            for line in decoded.lines() {
-                                let Some(data) = line.strip_prefix("data:").map(str::trim_start) else {
+                            while pos < end {
+                                let Some(nl_rel) =
+                                    state.g_buf[pos..end].iter().position(|&b| b == b'\n')
+                                else {
+                                    break;
+                                };
+                                let line_start = pos;
+                                pos += nl_rel + 1;
+                                let raw = String::from_utf8_lossy(&state.g_buf[line_start..pos]);
+                                let line = raw.trim_end_matches(['\r', '\n']);
+                                let Some(data) = line.strip_prefix("data:") else {
                                     continue;
                                 };
+                                let data = data.trim_start();
                                 if data == "[DONE]" {
                                     continue;
                                 }
@@ -1494,15 +1537,11 @@ async fn run_chat_request(
                                 let calls = state.g_acc.snapshot();
                                 let blocks = guardian::check(&gctx, &calls);
                                 if blocks.is_empty() {
-                                    // Пропускаем накопленное как есть и отключаем буфер.
-                                    let mut buf: Vec<u8> = Vec::with_capacity(state.g_held_len + bytes.len());
-                                    for h in state.g_held.iter() {
-                                        buf.extend_from_slice(h);
-                                    }
-                                    buf.extend_from_slice(&bytes);
+                                    // Разрешено — освободить буфер целиком,
+                                    // включая чанк решения (сырые байты).
+                                    let buf = std::mem::take(&mut state.g_buf);
+                                    state.g_parsed = 0;
                                     state.g_ctx = None;
-                                    state.g_held.clear();
-                                    state.g_held_len = 0;
                                     state.g_acc = guardian::StreamTc::default();
                                     decided = Some(Bytes::from(buf));
                                 } else {
@@ -1522,60 +1561,110 @@ async fn run_chat_request(
                                         });
                                     }
                                     let note = guardian::guard_note(&blocks);
-                                    // Текстовые дельты без tool_calls клиент
-                                    // должен получить; выкидываем только
-                                    // сами SSE-строки фрагментов вызовов
-                                    // (риды могут агрегировать несколько
-                                    // событий в один чанк — режем построчно).
-                                    let mut buf = String::new();
-                                    let filter_lines = |chunk: &[u8], buf: &mut String| {
-                                        for line in String::from_utf8_lossy(chunk).lines() {
-                                            let Some(data) = line.strip_prefix("data:") else {
-                                                continue;
-                                            };
-                                            let data = data.trim_start();
-                                            if data == "[DONE]"
-                                                || data.contains("\"tool_calls\"")
-                                            {
-                                                continue;
-                                            }
-                                            buf.push_str("data: ");
-                                            buf.push_str(data);
-                                            buf.push_str("\n\n");
-                                        }
+                                    let blocked_idx: std::collections::HashSet<usize> =
+                                        blocks.iter().map(|b| b.index).collect();
+                                    // Soft: разрешённые вызовы остаются клиенту
+                                    // (как в нестриме); hard: вся пачка в note.
+                                    let kept: Vec<&Value> = if gctx.hard {
+                                        Vec::new()
+                                    } else {
+                                        calls
+                                            .iter()
+                                            .enumerate()
+                                            .filter(|(i, _)| !blocked_idx.contains(i))
+                                            .map(|(_, c)| c)
+                                            .collect()
                                     };
-                                    for h in state.g_held.iter() {
-                                        filter_lines(h, &mut buf);
+                                    // Строки до чанка решения: content-дельты
+                                    // цели, дельты tool_calls и finish_reason
+                                    // вычищаются (по разбору JSON, не по подстроке).
+                                    let held_pre: Vec<u8> =
+                                        state.g_buf.drain(..line_start).collect();
+                                    let mut buf = String::new();
+                                    for seg in held_pre.split_inclusive(|b: &u8| *b == b'\n') {
+                                        let s =
+                                            String::from_utf8_lossy(seg).trim_end().to_string();
+                                        let Some(d) = s.strip_prefix("data:") else {
+                                            buf.push_str(&s);
+                                            buf.push('\n');
+                                            continue;
+                                        };
+                                        let d = d.trim_start();
+                                        if d == "[DONE]" {
+                                            continue;
+                                        }
+                                        match serde_json::from_str::<Value>(d) {
+                                            Ok(v) => {
+                                                let ch0 = v.get("choices").and_then(|c| c.get(0));
+                                                let is_tc = ch0
+                                                    .and_then(|c| c.get("delta"))
+                                                    .and_then(|d| d.get("tool_calls"))
+                                                    .is_some();
+                                                let is_fin =
+                                                    ch0.and_then(|c| c.get("finish_reason")).is_some();
+                                                if !is_tc && !is_fin {
+                                                    buf.push_str("data: ");
+                                                    buf.push_str(
+                                                        &serde_json::to_string(&v)
+                                                            .unwrap_or_default(),
+                                                    );
+                                                    buf.push_str("\n\n");
+                                                }
+                                            }
+                                            Err(_) => {
+                                                buf.push_str("data: ");
+                                                buf.push_str(d);
+                                                buf.push_str("\n\n");
+                                            }
+                                        }
                                     }
-                                    filter_lines(&bytes, &mut buf);
+                                    state.g_parsed = 0;
                                     state.g_ctx = None;
                                     state.g_blocked = true;
                                     state.g_note = Some(note.clone());
-                                    state.g_held.clear();
-                                    state.g_held_len = 0;
-                                    let ev = json!({"choices": [{"index": 0, "delta": {"content": note}, "finish_reason": "stop"}]});
-                                    buf.push_str(&format!("data: {ev}\n\ndata: [DONE]\n\n"));
+                                    state.g_acc = guardian::StreamTc::default();
+                                    if kept.is_empty() {
+                                        let ev = json!({"choices": [{
+                                            "index": 0,
+                                            "delta": {"content": note},
+                                            "finish_reason": "stop",
+                                        }]});
+                                        buf.push_str(&format!("data: {ev}\n\ndata: [DONE]\n\n"));
+                                    } else {
+                                        let ev_note = json!({"choices": [{
+                                            "index": 0,
+                                            "delta": {"content": note},
+                                        }]});
+                                        let ev_calls = json!({"choices": [{
+                                            "index": 0,
+                                            "delta": {"tool_calls": kept},
+                                        }]});
+                                        let ev_fin = json!({"choices": [{
+                                            "index": 0,
+                                            "delta": {},
+                                            "finish_reason": "tool_calls",
+                                        }]});
+                                        for ev in [&ev_note, &ev_calls, &ev_fin] {
+                                            buf.push_str("data: ");
+                                            buf.push_str(
+                                                &serde_json::to_string(ev).unwrap_or_default(),
+                                            );
+                                            buf.push_str("\n\n");
+                                        }
+                                        buf.push_str("data: [DONE]\n\n");
+                                    }
                                     decided = Some(Bytes::from(buf));
                                 }
                                 break;
                             }
+                            // Решения нет — зафиксировать границу разбора и
+                            // удерживать остаток буфера до следующих чанков.
+                            if state.g_ctx.is_some() {
+                                state.g_parsed = pos;
+                            }
                             if let Some(b) = decided {
                                 return Ok(b);
                             }
-                            if state.g_held_len + bytes.len() > GUARD_HELD_LIMIT {
-                                // Слишком длинный намёк на tool_calls — сдаёмся.
-                                let mut buf: Vec<u8> = Vec::with_capacity(state.g_held_len + bytes.len());
-                                for h in state.g_held.iter() {
-                                    buf.extend_from_slice(h);
-                                }
-                                buf.extend_from_slice(&bytes);
-                                state.g_ctx = None;
-                                state.g_held.clear();
-                                state.g_held_len = 0;
-                                return Ok(Bytes::from(buf));
-                            }
-                            state.g_held_len += bytes.len();
-                            state.g_held.push(bytes);
                             return Ok(Bytes::new());
                         }
                         return Ok(bytes);
@@ -1603,11 +1692,7 @@ async fn run_chat_request(
             // Guardian так и не получил finish_reason — отдаём накопленное
             // клиенту в хвосте, иначе байты tool_calls потеряются.
             let held_flush: Vec<u8> = if state.g_ctx.is_some() && !state.g_blocked {
-                let mut buf = Vec::with_capacity(state.g_held_len);
-                for h in state.g_held.iter() {
-                    buf.extend_from_slice(h);
-                }
-                buf
+                std::mem::take(&mut state.g_buf)
             } else {
                 Vec::new()
             };
