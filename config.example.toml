@@ -109,6 +109,25 @@ max_concurrent_requests = 2
 # Разделяем датасет: диалоги персоны пишем в БД с меткой untrusted_persona (или исключаем из dev-экспорта)
 record_to_training_dataset = false
 
+# Tool-Call Guardian (спека §6.3): детерминированная проверка исходящих
+# tool_calls до исполнения клиентом (агент сам запускает команды — шлюз
+# фильтрует то, что модель пытается ему подсунуть).
+[firewall.guardian]
+enabled = true
+# false — при мягком контуре только вычёркивать вызовы с пометкой в content;
+# при untrusted_persona всегда жёстко срезать все tool_calls.
+soft_block = true
+# Разрешены только функции, объявленные клиентом в массиве `tools`.
+enforce_declared_tools = true
+# Bash/read не должны лазить в секреты и кидать окружение.
+block_secret_paths = true
+# curl --noproxy '*' / -x "" и т.п. обходы прокси-переменных.
+block_proxy_bypass_flags = true
+# Хосты из сетевых вызовов должны упоминаться в контексте диалога или
+# быть в статическом списке ниже (поддомены разрешены).
+enforce_context_hosts = true
+allowed_domains = ["127.0.0.1", "localhost", "github.com", "githubusercontent.com", "huggingface.co", "crates.io", "docs.rs"]
+
 [embeddings]
 enabled = true
 host = "127.0.0.1"

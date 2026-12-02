@@ -273,6 +273,9 @@ pub struct FirewallConfig {
     pub api_keys: Vec<ApiKeyConfig>,
     #[serde(default)]
     pub tiers: FirewallTiers,
+    /// Tool-Call Guardian (спека §6.3).
+    #[serde(default)]
+    pub guardian: GuardianConfig,
 }
 
 /// API-ключ Bearer с привязкой к контуру доверия (`[[firewall.api_keys]]`).
@@ -316,6 +319,61 @@ fn default_trust_tier() -> TrustTier {
     TrustTier::InternalService
 }
 
+/// SafeAgents Tool-Call Guardian (спека §6): детерминированная проверка
+/// `tool_calls` в исходящем ответе LLM за 10–20 мс, без лишнего инференса.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GuardianConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Подмена заблокированного вызова текстовым предупреждением вместо HTTP-ошибки.
+    #[serde(default = "default_true")]
+    pub soft_block: bool,
+    /// Разрешены только инструменты, объявленные клиентом в `tools[*].function.name`.
+    #[serde(default = "default_true")]
+    pub enforce_declared_tools: bool,
+    #[serde(default = "default_true")]
+    pub block_secret_paths: bool,
+    #[serde(default = "default_true")]
+    pub block_proxy_bypass_flags: bool,
+    /// Сетевые инструменты ходят только на домены из `allowed_domains` либо
+    /// упомянутые в тексте входящих сообщений.
+    #[serde(default = "default_true")]
+    pub enforce_context_hosts: bool,
+    /// Статический белый список доменов; запись вида `://github.com` допустима
+    /// (префикс схемы игнорируется), поддомены разрешаются суффиксным матчем.
+    #[serde(default = "default_guardian_domains")]
+    pub allowed_domains: Vec<String>,
+}
+
+fn default_guardian_domains() -> Vec<String> {
+    [
+        "127.0.0.1",
+        "localhost",
+        "github.com",
+        "githubusercontent.com",
+        "huggingface.co",
+        "crates.io",
+        "docs.rs",
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+impl Default for GuardianConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            soft_block: true,
+            enforce_declared_tools: true,
+            block_secret_paths: true,
+            block_proxy_bypass_flags: true,
+            enforce_context_hosts: true,
+            allowed_domains: default_guardian_domains(),
+        }
+    }
+}
+
 impl Default for FirewallConfig {
     fn default() -> Self {
         Self {
@@ -325,6 +383,7 @@ impl Default for FirewallConfig {
             require_api_key: false,
             api_keys: Vec::new(),
             tiers: FirewallTiers::default(),
+            guardian: GuardianConfig::default(),
         }
     }
 }
@@ -993,6 +1052,32 @@ record_to_training_dataset = false
         assert_eq!(cfg.gateway.port, 11440);
         assert!(!cfg.backends.is_empty());
         assert!((1..=65535).contains(&cfg.wake.listen_port));
+        // Секция [firewall.guardian] из примера совпадает с дефолтами спеки §6.3.
+        assert_eq!(cfg.firewall.guardian, GuardianConfig::default());
+    }
+
+    #[test]
+    fn guardian_defaults_applied() {
+        let cfg: Config = toml::from_str(
+            "[gateway]\nhost=\"127.0.0.1\"\nport=11440\n[[backends]]\nname=\"x\"\nhost=\"127.0.0.1\"\nport=11441\n",
+        )
+        .unwrap();
+        let g = &cfg.firewall.guardian;
+        assert!(g.enabled && g.soft_block && g.enforce_declared_tools);
+        assert!(g.block_secret_paths && g.block_proxy_bypass_flags && g.enforce_context_hosts);
+        assert!(g.allowed_domains.iter().any(|d| d == "huggingface.co"));
+        assert!(g.allowed_domains.iter().any(|d| d == "127.0.0.1"));
+        // Отключение по флагу и unknown-поле отвергаются.
+        let off: Config = toml::from_str(
+            "[gateway]\nhost=\"127.0.0.1\"\nport=11440\n[[backends]]\nname=\"x\"\nhost=\"127.0.0.1\"\nport=11441\n[firewall.guardian]\nenabled=false\nsoft_block=false\n",
+        )
+        .unwrap();
+        assert!(!off.firewall.guardian.enabled);
+        assert!(!off.firewall.guardian.soft_block);
+        let bad = toml::from_str::<Config>(
+            "[gateway]\nhost=\"127.0.0.1\"\nport=11440\n[[backends]]\nname=\"x\"\nhost=\"127.0.0.1\"\nport=11441\n[firewall.guardian]\nnope=1\n",
+        );
+        assert!(bad.is_err());
     }
 
     #[test]

@@ -81,8 +81,8 @@
 - [x] `main.rs`: `notify-send` только при GUI-сессии (`DISPLAY`/`WAYLAND_DISPLAY` + `DBUS_SESSION_BUS_ADDRESS`)
 - [x] `[watchdog] startup_grace_sec = 90` в `config.example.toml`/`config.toml`
 
-## Фаза 9 — SafeAgents Tool-Call Guardian (спека §6) (🔄 в работе)
+## Фаза 9 — SafeAgents Tool-Call Guardian (спека §6) (✅ 2026-12-02)
 
-- [ ] `[firewall.guardian]` + `guardian.rs`: declared-tools, чёрный список секретов/env-дампов/обхода прокси, allowlist хостов по контексту диалога, анти-reward-hacking для `internal_service`
-- [ ] Soft-block tool_calls (нестрим: перезапись ответа; стрим: буфер до завершения args) + `ToolCallBlocked` в телеметрию/лог
-- [ ] E2E guardian + коммит
+- [x] `[firewall.guardian]` + `guardian.rs`: declared-tools, чёрный список секретов/env-дампов/обхода прокси, allowlist хостов по контексту диалога, анти-reward-hacking для `internal_service`
+- [x] Soft-block tool_calls (нестрим: перезапись ответа; стрим: буфер до завершения args) + `ToolCallBlocked` в телеметрию/лог
+- [x] E2E guardian + коммит

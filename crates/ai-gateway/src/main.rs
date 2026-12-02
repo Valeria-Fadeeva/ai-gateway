@@ -22,12 +22,12 @@ use ai_gateway::{
     compat,
     config::{Config, EmbeddingsConfig, FirewallConfig, GatewayConfig, OmniConfig, TrustTier},
     discovery::{BackendState, ServiceDiscovery, capabilities_from_props},
-    firewall, matcher,
+    firewall, guardian, matcher,
     power::PowerManager,
     router::{Class, Router},
     sse::{SseText, Utf8Stream},
     stream_guard::{GuardAction, StreamGuard},
-    telemetry::{self, MetricRow, MetricStatus, TrajectoryRow},
+    telemetry::{self, EventRow, MetricRow, MetricStatus, TrajectoryRow},
     watchdog::{ActivityLedger, BackendWatchdog, NotifyEvent},
 };
 use axum::{
@@ -371,6 +371,16 @@ struct StreamState {
     /// `usage` из последнего чанка (`stream_options.include_usage`) — для
     /// финального события `response.completed`.
     usage: Option<Value>,
+    /// Спека §6: Tool-Call Guardian для Chat-стрима. Пока `g_ctx` задан,
+    /// чанки с накапливающимися `delta.tool_calls` копятся в `g_held`
+    /// и не уходят клиенту, пока не накопится полный вызов и `finish_reason`.
+    g_ctx: Option<guardian::GuardianContext>,
+    g_acc: guardian::StreamTc,
+    g_held: Vec<Bytes>,
+    g_held_len: usize,
+    /// Решения гардиана: `true` — вызовы заблокированы, всё после — тишина.
+    g_blocked: bool,
+    g_note: Option<String>,
 }
 
 /// Форма ответа клиента, обслуживаемая общим конвейером чата (спека §1.2).
@@ -385,6 +395,8 @@ enum ApiShape {
 }
 
 const TRAJECTORY_TEXT_LIMIT: usize = 128 * 1024;
+/// Потолок буфера Tool-Call Guardian в стриме: дольше ждать не имеет смысла.
+const GUARD_HELD_LIMIT: usize = 128 * 1024;
 
 type ApiError = (StatusCode, Json<Value>);
 
@@ -1138,7 +1150,7 @@ async fn run_chat_request(
             ));
         }
 
-        let (clean_text, _) = if ok && st.firewall.enabled {
+        let (mut clean_text, _) = if ok && st.firewall.enabled {
             firewall::sanitize_output(&raw_text, enable_dlp)
         } else {
             (raw_text, false)
@@ -1173,6 +1185,94 @@ async fn run_chat_request(
                     }
                 }
                 Err(e) => warn!("Multimodal Bridge B (TTS): {e}"),
+            }
+        }
+
+        // Спека §6: Tool-Call Guardian — детерминированная проверка
+        // исходящих tool_calls до отдачи клиенту и записи в траекторию.
+        if ok && st.firewall.enabled && st.firewall.guardian.enabled {
+            let calls: Vec<Value> = payload
+                .get("choices")
+                .and_then(|c| c.get(0))
+                .and_then(|c| c.get("message"))
+                .and_then(|m| m.get("tool_calls"))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if !calls.is_empty() {
+                let gctx = guardian::build_context(
+                    &body,
+                    tier,
+                    policy.allow_tool_calls,
+                    &st.firewall.guardian,
+                );
+                let blocks = guardian::check(&gctx, &calls);
+                if !blocks.is_empty() {
+                    for b in &blocks {
+                        warn!(
+                            "Tool-Call Guardian [{}]: '{}' заблокирован — {}",
+                            tier.as_str(),
+                            b.name,
+                            b.reason
+                        );
+                        st.telemetry.event(EventRow {
+                            timestamp: now_iso(),
+                            kind: "ToolCallBlocked".into(),
+                            port: Some(backend_port),
+                            unit: None,
+                            detail: Some(format!("{}: {}", b.name, b.reason)),
+                        });
+                    }
+                    let note = guardian::guard_note(&blocks);
+                    if gctx.hard {
+                        // untrusted_persona / soft_block=false: жёсткая чистка.
+                        clean_text = note;
+                        if let Some(choice) = payload.get_mut("choices").and_then(|c| c.get_mut(0))
+                        {
+                            if let Some(msg) =
+                                choice.get_mut("message").and_then(Value::as_object_mut)
+                            {
+                                msg.remove("tool_calls");
+                                msg["content"] = Value::String(clean_text.clone());
+                            }
+                            choice["finish_reason"] = Value::String("stop".into());
+                        }
+                    } else {
+                        let blocked: std::collections::HashSet<usize> =
+                            blocks.iter().map(|b| b.index).collect();
+                        let kept: Vec<Value> = calls
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, _)| !blocked.contains(i))
+                            .map(|(_, c)| c.clone())
+                            .collect();
+                        let merged = if clean_text.is_empty() {
+                            note.clone()
+                        } else {
+                            format!("{clean_text}\n{note}")
+                        };
+                        clean_text = merged;
+                        let kept_empty = kept.is_empty();
+                        if let Some(choice) = payload.get_mut("choices").and_then(|c| c.get_mut(0))
+                        {
+                            if let Some(msg) =
+                                choice.get_mut("message").and_then(Value::as_object_mut)
+                            {
+                                if kept_empty {
+                                    msg.remove("tool_calls");
+                                } else {
+                                    msg["tool_calls"] = Value::Array(kept);
+                                }
+                                msg["content"] = Value::String(clean_text.clone());
+                            }
+                            // Клиент исполняет только оставшиеся вызовы; если
+                            // гардиан срезал все — это уже обычный останов.
+                            if kept_empty {
+                                choice["finish_reason"] = Value::String("stop".into());
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -1288,6 +1388,19 @@ async fn run_chat_request(
 
     let enable_dlp = st.firewall.enabled && policy.enable_output_dlp;
     let record_dataset = policy.record_to_training_dataset;
+    // Спека §6: guardian для Chat-стрима (Legacy/Responses проверяются на
+    // нестримовой ветке; их SSE переупаковывается целиком в другом конвейере).
+    let guard_ctx =
+        if st.firewall.enabled && st.firewall.guardian.enabled && matches!(shape, ApiShape::Chat) {
+            Some(guardian::build_context(
+                &body,
+                tier,
+                policy.allow_tool_calls,
+                &st.firewall.guardian,
+            ))
+        } else {
+            None
+        };
     let shared = Arc::new(std::sync::Mutex::new(StreamState {
         guard: StreamGuard::with_dlp(enable_dlp),
         utf8: Utf8Stream::new(),
@@ -1296,11 +1409,18 @@ async fn run_chat_request(
         first_token_ms: None,
         lines: compat::SseLines::new(),
         usage: None,
+        g_ctx: guard_ctx,
+        g_acc: guardian::StreamTc::default(),
+        g_held: Vec::new(),
+        g_held_len: 0,
+        g_blocked: false,
+        g_note: None,
     }));
     let aborted = Arc::new(AtomicBool::new(false));
     let (s_map, s_fin) = (Arc::clone(&shared), Arc::clone(&shared));
     let (ab_map, ab_fin) = (Arc::clone(&aborted), Arc::clone(&aborted));
     let telemetry = st.telemetry.clone();
+    let telemetry_map = telemetry.clone();
     let model_id = route.model_id.clone();
     let (ledger_map, ledger_fin) = (Arc::clone(&st.ledger), Arc::clone(&st.ledger));
     let (port_map, port_fin) = (backend_port, backend_port);
@@ -1311,6 +1431,7 @@ async fn run_chat_request(
         let ab = Arc::clone(&ab_map);
         let ledger = Arc::clone(&ledger_map);
         let shape_l = shape_map.clone();
+        let tel = telemetry_map.clone();
         async move {
             match item {
                 Ok(bytes) => {
@@ -1341,6 +1462,122 @@ async fn run_chat_request(
                     }
                     state.sse.feed(&decoded);
                     if matches!(shape_l, ApiShape::Chat) {
+                        // Спека §6.2: копим дельты tool_calls, пока не
+                        // накопится полный вызов с finish_reason.
+                        if state.g_blocked {
+                            return Ok(Bytes::new());
+                        }
+                        if let Some(gctx) = state.g_ctx.clone()
+                            && (state.g_held_len > 0 || decoded.contains("\"tool_calls\""))
+                        {
+                            let mut decided: Option<Bytes> = None;
+                            for line in decoded.lines() {
+                                let Some(data) = line.strip_prefix("data:").map(str::trim_start) else {
+                                    continue;
+                                };
+                                if data == "[DONE]" {
+                                    continue;
+                                }
+                                let Ok(chunk) = serde_json::from_str::<Value>(data) else {
+                                    continue;
+                                };
+                                state.g_acc.absorb(&chunk);
+                                let fin = chunk
+                                    .get("choices")
+                                    .and_then(|c| c.get(0))
+                                    .and_then(|c| c.get("finish_reason"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                if fin.is_empty() {
+                                    continue;
+                                }
+                                let calls = state.g_acc.snapshot();
+                                let blocks = guardian::check(&gctx, &calls);
+                                if blocks.is_empty() {
+                                    // Пропускаем накопленное как есть и отключаем буфер.
+                                    let mut buf: Vec<u8> = Vec::with_capacity(state.g_held_len + bytes.len());
+                                    for h in state.g_held.iter() {
+                                        buf.extend_from_slice(h);
+                                    }
+                                    buf.extend_from_slice(&bytes);
+                                    state.g_ctx = None;
+                                    state.g_held.clear();
+                                    state.g_held_len = 0;
+                                    state.g_acc = guardian::StreamTc::default();
+                                    decided = Some(Bytes::from(buf));
+                                } else {
+                                    for b in &blocks {
+                                        warn!(
+                                            "Tool-Call Guardian [{}]: '{}' заблокирован — {}",
+                                            gctx.tier.as_str(),
+                                            b.name,
+                                            b.reason
+                                        );
+                                        tel.event(EventRow {
+                                            timestamp: now_iso(),
+                                            kind: "ToolCallBlocked".into(),
+                                            port: Some(port_map),
+                                            unit: None,
+                                            detail: Some(format!("{}: {}", b.name, b.reason)),
+                                        });
+                                    }
+                                    let note = guardian::guard_note(&blocks);
+                                    // Текстовые дельты без tool_calls клиент
+                                    // должен получить; выкидываем только
+                                    // сами SSE-строки фрагментов вызовов
+                                    // (риды могут агрегировать несколько
+                                    // событий в один чанк — режем построчно).
+                                    let mut buf = String::new();
+                                    let filter_lines = |chunk: &[u8], buf: &mut String| {
+                                        for line in String::from_utf8_lossy(chunk).lines() {
+                                            let Some(data) = line.strip_prefix("data:") else {
+                                                continue;
+                                            };
+                                            let data = data.trim_start();
+                                            if data == "[DONE]"
+                                                || data.contains("\"tool_calls\"")
+                                            {
+                                                continue;
+                                            }
+                                            buf.push_str("data: ");
+                                            buf.push_str(data);
+                                            buf.push_str("\n\n");
+                                        }
+                                    };
+                                    for h in state.g_held.iter() {
+                                        filter_lines(h, &mut buf);
+                                    }
+                                    filter_lines(&bytes, &mut buf);
+                                    state.g_ctx = None;
+                                    state.g_blocked = true;
+                                    state.g_note = Some(note.clone());
+                                    state.g_held.clear();
+                                    state.g_held_len = 0;
+                                    let ev = json!({"choices": [{"index": 0, "delta": {"content": note}, "finish_reason": "stop"}]});
+                                    buf.push_str(&format!("data: {ev}\n\ndata: [DONE]\n\n"));
+                                    decided = Some(Bytes::from(buf));
+                                }
+                                break;
+                            }
+                            if let Some(b) = decided {
+                                return Ok(b);
+                            }
+                            if state.g_held_len + bytes.len() > GUARD_HELD_LIMIT {
+                                // Слишком длинный намёк на tool_calls — сдаёмся.
+                                let mut buf: Vec<u8> = Vec::with_capacity(state.g_held_len + bytes.len());
+                                for h in state.g_held.iter() {
+                                    buf.extend_from_slice(h);
+                                }
+                                buf.extend_from_slice(&bytes);
+                                state.g_ctx = None;
+                                state.g_held.clear();
+                                state.g_held_len = 0;
+                                return Ok(Bytes::from(buf));
+                            }
+                            state.g_held_len += bytes.len();
+                            state.g_held.push(bytes);
+                            return Ok(Bytes::new());
+                        }
                         return Ok(bytes);
                     }
                     let lines = state.lines.push(&decoded);
@@ -1356,18 +1593,31 @@ async fn run_chat_request(
     let st_notifier = st.notifier.clone();
     let finalizer = stream::once(async move {
         let was_aborted = ab_fin.load(Ordering::Relaxed);
-        let (mut text, abort_reason, ttft_ms, (tail_lines, usage)) = {
+        let (mut text, abort_reason, ttft_ms, (tail_lines, usage), g_flush, g_note) = {
             let mut state = s_fin.lock().unwrap_or_else(|e| e.into_inner());
             let rest = state.utf8.finish();
             if !rest.is_empty() {
                 state.sse.feed(&rest);
             }
             let pending = state.lines.finish();
+            // Guardian так и не получил finish_reason — отдаём накопленное
+            // клиенту в хвосте, иначе байты tool_calls потеряются.
+            let held_flush: Vec<u8> = if state.g_ctx.is_some() && !state.g_blocked {
+                let mut buf = Vec::with_capacity(state.g_held_len);
+                for h in state.g_held.iter() {
+                    buf.extend_from_slice(h);
+                }
+                buf
+            } else {
+                Vec::new()
+            };
             (
                 state.sse.finish(),
                 state.abort_reason,
                 state.first_token_ms,
                 (pending, state.usage.take()),
+                held_flush,
+                state.g_note.take(),
             )
         };
         ledger_fin.request_finished(port_fin);
@@ -1378,6 +1628,15 @@ async fn run_chat_request(
             tokio::spawn(async move {
                 notifier.fire("stream_guard_abort", reason, &model).await;
             });
+        }
+        // Спека §6: заметка гардиана попадает в траекторию, чтобы future
+        // тренировки не видели «успешный» tool_call, который клиент не получил.
+        if let Some(note) = g_note {
+            if text.is_empty() {
+                text = note;
+            } else {
+                text = format!("{text}\n{note}");
+            }
         }
         if text.len() > TRAJECTORY_TEXT_LIMIT {
             let mut cut = TRAJECTORY_TEXT_LIMIT;
@@ -1440,7 +1699,7 @@ async fn run_chat_request(
         );
         // Хвост формата-обёртки: недосланные строки legacy + события Responses.
         let tail = match &shape_fin {
-            ApiShape::Chat => String::new(),
+            ApiShape::Chat => String::from_utf8_lossy(&g_flush).into_owned(),
             ApiShape::Legacy => {
                 let mut out = String::new();
                 let mut unused = None;

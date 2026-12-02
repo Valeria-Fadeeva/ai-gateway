@@ -12,6 +12,7 @@ pub mod compat;
 pub mod config;
 pub mod discovery;
 pub mod firewall;
+pub mod guardian;
 pub mod matcher;
 pub mod power;
 pub mod router;
