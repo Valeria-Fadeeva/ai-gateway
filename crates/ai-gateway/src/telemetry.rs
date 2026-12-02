@@ -459,6 +459,18 @@ mod tests {
         assert_eq!(totals.completion_tokens, 50);
         assert!(totals.avg_decode_tps.is_some());
         drop(handle);
+        let wal = format!("{}-wal", path.display());
+        let shm = format!("{}-shm", path.display());
+        // Закрытие пула асинхронное (пул у воркера в клоне): ждём, пока SQLite
+        // сам чекпоинтит и снесёт WAL-сателлиты, иначе в /tmp остаются сироты.
+        for _ in 0..100 {
+            if !std::path::Path::new(&wal).exists() && !std::path::Path::new(&shm).exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
         let _res = std::fs::remove_file(&path);
+        let _res = std::fs::remove_file(&wal);
+        let _res = std::fs::remove_file(&shm);
     }
 }
