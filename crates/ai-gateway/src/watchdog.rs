@@ -145,6 +145,67 @@ fn cooldown_ok(last: Option<Instant>, now: Instant, cooldown: Duration) -> bool 
     last.is_none_or(|t| now.duration_since(t) >= cooldown)
 }
 
+/// Возраст последнего запуска юнита по `systemctl show -p
+/// ExecMainStartTimestamp` (fix_1 §1a); `None` — юнит не задан, команда
+/// недоступна или timestamp пуст (юнит не запускался).
+async fn unit_start_age(unit: Option<&str>) -> Option<Duration> {
+    let unit = unit?;
+    let res = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::process::Command::new("systemctl")
+            .args(["show", unit, "-p", "ExecMainStartTimestamp"])
+            .env("LC_ALL", "C")
+            .output(),
+    )
+    .await
+    .ok()?;
+    let out = res.ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let ts = parse_systemd_ts(&text, "ExecMainStartTimestamp")?;
+    (chrono::Utc::now() - ts.with_timezone(&chrono::Utc))
+        .to_std()
+        .ok()
+}
+
+/// Разбор строки `KEY=Wed 2026-12-02 08:22:25 +05` (и варианта с аббревиатурой
+/// часового пояса перед смещением, как печатает `systemctl show` c нативной
+/// локалью: `... 08:22:25 MSK +03`) в абсолютный момент времени.
+fn parse_systemd_ts(out: &str, key: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    let val = out
+        .lines()
+        .find(|l| l.starts_with(key))?
+        .split_once('=')?
+        .1
+        .trim();
+    if val.is_empty() {
+        return None;
+    }
+    let mut it = val.split_whitespace();
+    let (Some(_weekday), Some(date), Some(time)) = (it.next(), it.next(), it.next()) else {
+        return None;
+    };
+    // Остаток — необязательная аббревиатура TZ и смещение `+HH`/`+HHMM`/`+HH:MM`.
+    let mut offset_secs: Option<i32> = None;
+    for tok in it {
+        let Some(rest) = tok.strip_prefix('+').or(tok.strip_prefix('-')) else {
+            continue;
+        };
+        let digits: String = rest.chars().filter(char::is_ascii_digit).collect();
+        let (h, m): (i32, i32) = match digits.len() {
+            2 => (digits.parse().ok()?, 0),
+            4 | 6 => (digits[..2].parse().ok()?, digits[2..4].parse().ok()?),
+            _ => return None,
+        };
+        let secs = h * 3600 + m * 60;
+        offset_secs = Some(if tok.starts_with('-') { -secs } else { secs });
+    }
+    let offset = chrono::FixedOffset::east_opt(offset_secs?)?;
+    let naive =
+        chrono::NaiveDateTime::parse_from_str(&format!("{date} {time}"), "%Y-%m-%d %H:%M:%S")
+            .ok()?;
+    naive.and_local_timezone(offset).single()
+}
+
 /// Порог срабатывания watchdog: 3 последовательных провала `/health` (§3.1.3).
 const HEALTH_FAIL_THRESHOLD: u32 = 3;
 
@@ -241,6 +302,11 @@ impl BackendWatchdog {
                 _ => None,
             };
         let slots_ok = slots.is_some();
+        // fix_1 §1b: любой слот с `is_processing: true` = бэкенд занят
+        // прямой генерацией (запросы могут идти мимо шлюза) — спинлок мнимый.
+        let slots_busy = slots
+            .as_ref()
+            .is_some_and(|s| s.iter().any(|x| x.is_processing));
         if let Some(slots) = slots {
             for slot in slots.iter().filter(|s| s.is_processing) {
                 let key = (backend.port, slot.id);
@@ -290,10 +356,28 @@ impl BackendWatchdog {
         );
 
         // 5. Эскалация L2 (§4.1.2): спин при нулевой нагрузке, мёртвый /health,
-        //    либо token stall при недоступном /slots.
+        //    либо token stall при недоступном /slots. Спинлок дополнительно
+        //    гасится grace-периодом после старта юнита и занятыми слотами
+        //    (fix_1 §1a/§1b) — загрузка 100+ ГБ GGUF даёт 100 % CPU без
+        //    запросов через шлюз, это не зависание.
         let active = self.ledger.active_requests(backend.port);
-        let reason = if spin_ready && active == 0 {
+        let spin_trip = spin_ready && active == 0;
+        let spin_skip = if spin_trip {
+            self.spin_skip_reason(backend.systemd_unit.as_deref(), slots_busy)
+                .await
+        } else {
+            None
+        };
+        let reason = if spin_trip && spin_skip.is_none() {
             Some("cpu spinlock при отсутствии активных запросов")
+        } else if spin_trip {
+            tracing::info!(
+                "watchdog: cpu spinlock на :{} пропущен — {}",
+                backend.port,
+                spin_skip.as_deref().unwrap_or("")
+            );
+            st.spin_since = None;
+            None
         } else if st.health_fails >= HEALTH_FAIL_THRESHOLD {
             Some("несколько последовательных провалов /health")
         } else if token_stall && !slots_ok {
@@ -340,6 +424,22 @@ impl BackendWatchdog {
             Ok(Err(e)) => tracing::debug!("watchdog: erase {url}: {e}"),
             Err(_) => tracing::debug!("watchdog: erase {url} — таймаут"),
         }
+    }
+
+    /// fix_1 §1a/§1b: причины пропустить L2-перезапуск по cpu spinlock —
+    /// юнит запущен недавно (загрузка большого GGUF грузит CPU на минуты)
+    /// либо слоты заняты прямой генерацией (запросы идут мимо шлюза).
+    async fn spin_skip_reason(&self, unit: Option<&str>, slots_busy: bool) -> Option<String> {
+        if let Some(age) = unit_start_age(unit).await
+            && age < Duration::from_secs(self.cfg.startup_grace_sec)
+        {
+            return Some(format!(
+                "юнит запущен {} с назад — прогрев модели (startup_grace_sec={})",
+                age.as_secs(),
+                self.cfg.startup_grace_sec
+            ));
+        }
+        slots_busy.then(|| "слоты заняты прямой генерацией (/slots is_processing=true)".to_string())
     }
 
     /// L2: D-Bus `Manager.RestartUnit(unit, "replace")` c cooldown,
@@ -608,5 +708,25 @@ mod tests {
         l.request_finished(11441); // saturating — не уходит в минус
         assert_eq!(l.active_requests(11441), 0);
         assert!(l.stall_gap(11441, Instant::now()).is_none());
+    }
+
+    #[test]
+    fn parses_systemd_start_timestamp() {
+        let ts = parse_systemd_ts(
+            "ExecMainStartTimestamp=Wed 2026-12-02 08:22:25 +05\n",
+            "ExecMainStartTimestamp",
+        )
+        .expect("формат systemctl должен разбираться");
+        assert_eq!(ts.to_rfc3339(), "2026-12-02T08:22:25+05:00");
+        // Вариант с аббревиатурой TZ и смещением +HHMM.
+        let ts = parse_systemd_ts(
+            "ExecMainStartTimestamp=Fri 2026-12-04 12:00:00 MSK +0300\n",
+            "ExecMainStartTimestamp",
+        )
+        .expect("формат с аббревиатурой TZ должен разбираться");
+        assert_eq!(ts.to_rfc3339(), "2026-12-04T12:00:00+03:00");
+        // Пустое значение (юнит не запускался) и отсутствие ключа — None.
+        assert!(parse_systemd_ts("ExecMainStartTimestamp=\n", "ExecMainStartTimestamp").is_none());
+        assert!(parse_systemd_ts("MainPID=1\n", "ExecMainStartTimestamp").is_none());
     }
 }

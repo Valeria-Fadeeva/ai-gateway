@@ -21,8 +21,8 @@ use ai_gateway::{
     audit::{self, AuditRecord},
     compat,
     config::{Config, EmbeddingsConfig, FirewallConfig, GatewayConfig, OmniConfig, TrustTier},
-    discovery::{ServiceDiscovery, capabilities_from_props},
-    firewall,
+    discovery::{BackendState, ServiceDiscovery, capabilities_from_props},
+    firewall, matcher,
     power::PowerManager,
     router::{Class, Router},
     sse::{SseText, Utf8Stream},
@@ -132,8 +132,22 @@ impl AbortNotifier {
             .as_ref()
             .filter(|w| w.enabled)
             .map(|w| (cfg_http_client(), w.url()));
+        // fix_1 §1c: systemd-сервис без пользовательской сессии не может
+        // показать уведомление («Невозможно автоматически запустить D-Bus без
+        // X11 $DISPLAY» в логе на каждом рестарте) — шлём notify-send только
+        // при наличии дисплея и сессионного D-Bus.
+        let session_gui = (std::env::var_os("DISPLAY").is_some()
+            || std::env::var_os("WAYLAND_DISPLAY").is_some())
+            && std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some();
+        if cfg.notify_on_abort && !session_gui {
+            tracing::info!(
+                "notify-send отключён: нет пользовательской GUI-сессии \
+                 (DISPLAY/WAYLAND_DISPLAY + DBUS_SESSION_BUS_ADDRESS); \
+                 события идут в лог, telemetry и webhook"
+            );
+        }
         Self {
-            notify_send: cfg.notify_on_abort,
+            notify_send: cfg.notify_on_abort && session_gui,
             webhook,
         }
     }
@@ -170,6 +184,181 @@ fn cfg_http_client() -> reqwest::Client {
         .build()
         .unwrap_or_default()
 }
+
+/// Результат резервирования маршрута: (route с leases, класс сложности,
+/// chat URL, порт бэкенда, алиас модели, capabilities из `/props`).
+type Routed = (ai_gateway::router::Route, Class, String, u16, String, Value);
+
+/// Максимальное ожидание готовности бэкенда (загрузка GGUF после рестарта)
+/// вместо мгновенного 404 (fix_1 §2).
+const WARMUP_TIMEOUT_SEC: u64 = 30;
+
+#[derive(Debug, PartialEq, Eq)]
+enum Warmup {
+    /// Запрошенная модель не относится к лежащим бэкендам — это 404, не прогрев.
+    NotOurs,
+    /// Дождавшиеся бэкенды живы, каталог моделей обновлён.
+    Ready,
+    /// `/health` так и не ответил за `WARMUP_TIMEOUT_SEC`.
+    TimedOut,
+}
+
+/// Запрос адресован бэкенду напрямую: совпали имя сервиса, `models_hint` или
+/// отдаваемая модель (та же нормализация, что у матчера).
+fn request_bound_to_backend(
+    requested: &str,
+    backend: &BackendState,
+    disc: &ServiceDiscovery,
+) -> bool {
+    if requested.is_empty() || requested == "auto" {
+        return true;
+    }
+    let want = matcher::normalize(requested);
+    if want.is_empty() {
+        return false;
+    }
+    std::iter::once(backend.config.name.clone())
+        .chain(backend.config.models_hint.iter().cloned())
+        .chain(disc.effective_models(backend))
+        .flat_map(|c| matcher::normalize(&c))
+        .any(|c| want.contains(&c))
+}
+
+async fn health_ok(st: &AppState, url: &str) -> bool {
+    tokio::time::timeout(Duration::from_secs(2), st.http.get(url).send())
+        .await
+        .ok()
+        .and_then(|res| res.ok())
+        .is_some_and(|r| r.status().is_success())
+}
+
+/// Модель не зарезолвилась, но её бэкенд сконфигурирован и молчит (юнит
+/// перезапускался watchdog'ом и грузит GGUF) — ждём `/health` шагами по 1 с
+/// до `WARMUP_TIMEOUT_SEC` (fix_1 §2) и освежаем каталог.
+async fn warmup_backends(st: &AppState, requested: &str) -> Warmup {
+    let urls: Vec<String> = {
+        let disc = st.discovery.lock().await;
+        disc.backends()
+            .iter()
+            .filter(|b| !b.healthy)
+            .filter(|b| request_bound_to_backend(requested, b, &disc))
+            .map(|b| b.config.health_url())
+            .collect()
+    };
+    if urls.is_empty() {
+        return Warmup::NotOurs;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(WARMUP_TIMEOUT_SEC);
+    for url in &urls {
+        info!("греем бэкенд {url}: модель '{requested}' может загружаться");
+    }
+    // Достаточно, чтобы ОДИН из привязанных бэкендов отдал /health — резервирование
+    // пойдёт по живым; ждать все (в т.ч. лежачий сосед по имени модели) незачем.
+    loop {
+        for url in &urls {
+            if health_ok(st, url).await {
+                st.discovery.lock().await.refresh().await;
+                return Warmup::Ready;
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            warn!("ни один привязанный бэкенд не отдал /health за {WARMUP_TIMEOUT_SEC} с");
+            return Warmup::TimedOut;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// Первая попытка резервирования (короткая секция под локом discovery).
+async fn attempt_resolve(st: &AppState, body: &Value, requested: &str) -> Option<Routed> {
+    let discovery = st.discovery.lock().await;
+    let decision = if requested == "auto" || requested.is_empty() {
+        st.router.resolve_auto(&st.http, body, &discovery).await
+    } else {
+        st.router
+            .resolve(requested, &discovery)
+            .map(|r| (r, Class::Fast))
+    };
+    decision.and_then(|(route, class)| {
+        let backend = discovery.backend(route.backend_index)?;
+        let model_alias = backend.config.name.clone();
+        // Ответственность за отрисовку мультимодальности (спека §5.3).
+        let supports = backend
+            .props
+            .as_ref()
+            .map_or_else(std::default::Default::default, capabilities_from_props);
+        Some((
+            route,
+            class,
+            backend.config.chat_url(),
+            backend.config.port,
+            model_alias,
+            supports,
+        ))
+    })
+}
+
+/// 404/503 при неудачной маршрутизации с протоколом причин (fix_1: такие
+/// отказы раньше были безликими): в лог пишутся живые кандидаты, чтобы видно
+/// было, матчер ли промахнулся или бэкенды лежат.
+async fn resolve_failure(st: &AppState, shown: &str) -> ApiError {
+    let cands = {
+        let disc = st.discovery.lock().await;
+        disc.live_candidates()
+            .into_iter()
+            .map(|(_, m)| m)
+            .collect::<Vec<_>>()
+    };
+    if cands.is_empty() {
+        warn!("модель '{shown}': живых бэкендов нет — все /health мертвы");
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "нет живых бэкендов",
+            "backend_error",
+        );
+    }
+    warn!(
+        "модель '{shown}' не сопоставилась ни с одной запущенной моделью; \
+         живые модели: {cands:?}"
+    );
+    api_error(
+        StatusCode::NOT_FOUND,
+        format!("модель '{shown}' не найдена среди запущенных"),
+        "invalid_request_error",
+    )
+}
+
+/// Резервирование маршрута с прогревом: при промахе матчера проверяем, не
+/// грузится ли нужный бэкенд, и только потом выдаём 404/503 (fix_1 §2).
+async fn resolve_route(st: &AppState, body: &Value, requested: &str) -> Result<Routed, ApiError> {
+    let shown = if requested.is_empty() {
+        "auto"
+    } else {
+        requested
+    };
+    if let Some(r) = attempt_resolve(st, body, requested).await {
+        return Ok(r);
+    }
+    match warmup_backends(st, requested).await {
+        Warmup::NotOurs => Err(resolve_failure(st, shown).await),
+        Warmup::TimedOut => match attempt_resolve(st, body, requested).await {
+            Some(r) => Ok(r),
+            None => Err(api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!(
+                    "модель '{shown}' загружается: бэкенд не отдал /health за \
+                     {WARMUP_TIMEOUT_SEC} с"
+                ),
+                "model_loading",
+            )),
+        },
+        Warmup::Ready => match attempt_resolve(st, body, requested).await {
+            Some(r) => Ok(r),
+            None => Err(resolve_failure(st, shown).await),
+        },
+    }
+}
+
 struct StreamState {
     guard: StreamGuard,
     utf8: Utf8Stream,
@@ -810,56 +999,9 @@ async fn run_chat_request(
         ));
     }
 
-    // --- маршрутизация (короткая секция под локом discovery) ---
-    let routed = {
-        let discovery = st.discovery.lock().await;
-        if discovery.live_candidates().is_empty() {
-            return Err(api_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "нет живых бэкендов",
-                "backend_error",
-            ));
-        }
-        let decision = if requested == "auto" || requested.is_empty() {
-            st.router.resolve_auto(&st.http, &body, &discovery).await
-        } else {
-            st.router
-                .resolve(&requested, &discovery)
-                .map(|r| (r, Class::Fast))
-        };
-        decision.and_then(|(route, class)| {
-            let backend = discovery.backend(route.backend_index)?;
-            let model_alias = backend.config.name.clone();
-            // Ответственность за отрисовку мультимодальности (спека §5.3).
-            let supports = backend
-                .props
-                .as_ref()
-                .map_or_else(std::default::Default::default, capabilities_from_props);
-            Some((
-                route,
-                class,
-                backend.config.chat_url(),
-                backend.config.port,
-                model_alias,
-                supports,
-            ))
-        })
-    };
-    let (route, _class, chat_url, backend_port, _model_alias, supports) = match routed {
-        Some(r) => r,
-        None => {
-            let shown = if requested.is_empty() {
-                "auto"
-            } else {
-                &requested
-            };
-            return Err(api_error(
-                StatusCode::NOT_FOUND,
-                format!("модель '{shown}' не найдена среди запущенных"),
-                "invalid_request_error",
-            ));
-        }
-    };
+    // --- маршрутизация с прогревом бэкенда после рестарта (fix_1 §2) ---
+    let (route, _class, chat_url, backend_port, _model_alias, supports) =
+        resolve_route(st, &body, &requested).await?;
 
     if st.firewall.enabled && !policy.is_model_allowed(&requested, Some(&route.model_id)) {
         return Err(api_error(

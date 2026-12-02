@@ -576,6 +576,10 @@ pub struct WatchdogConfig {
     /// Circuit breaker: не перезапускать юнит чаще (§4.1).
     #[serde(default = "default_wd_restart_cooldown_sec")]
     pub restart_cooldown_sec: u64,
+    /// Не считать `cpu spinlock` аварийным в течение этого срока после запуска
+    /// юнита — загрузка большого GGUF с диска грузит CPU на минуты (fix_1 §1a).
+    #[serde(default = "default_wd_startup_grace_sec")]
+    pub startup_grace_sec: u64,
 }
 
 fn default_wd_check_interval_sec() -> u64 {
@@ -596,6 +600,9 @@ fn default_wd_cpu_spin_timeout_sec() -> u64 {
 fn default_wd_restart_cooldown_sec() -> u64 {
     120
 }
+fn default_wd_startup_grace_sec() -> u64 {
+    90
+}
 
 impl Default for WatchdogConfig {
     fn default() -> Self {
@@ -607,6 +614,7 @@ impl Default for WatchdogConfig {
             cpu_spin_threshold_percent: default_wd_cpu_spin_percent(),
             cpu_spin_timeout_sec: default_wd_cpu_spin_timeout_sec(),
             restart_cooldown_sec: default_wd_restart_cooldown_sec(),
+            startup_grace_sec: default_wd_startup_grace_sec(),
         }
     }
 }
@@ -1080,6 +1088,7 @@ trust_tier = "untrusted_persona"
         assert!((cfg.watchdog.cpu_spin_threshold_percent - 95.0).abs() < f64::EPSILON);
         assert_eq!(cfg.watchdog.cpu_spin_timeout_sec, 30);
         assert_eq!(cfg.watchdog.restart_cooldown_sec, 120);
+        assert_eq!(cfg.watchdog.startup_grace_sec, 90);
         // Omni выключен по умолчанию, но с дефолтным профилем.
         assert!(!cfg.omni.enabled);
         assert_eq!(cfg.omni.port, 11443);

@@ -207,7 +207,11 @@ pub fn check_input(body: &Value, policy: &TierPolicy) -> Result<(), FirewallViol
         let clean_text = normalize_and_strip_invisible(&raw_text);
         let lower = clean_text.to_ascii_lowercase();
 
-        if policy.block_template_tokens {
+        // Управляющие токены шаблонов проверяем только когда включён сам
+        // input guard: в контуре `trusted_dev` (`enable_input_guard = false`)
+        // агент свободно обсуждает/редактирует промпт-шаблоны и логи с
+        // ``, `</|turn|>` и т. п. (фикс fix_1 §4).
+        if policy.enable_input_guard && policy.block_template_tokens {
             for &tok in FORBIDDEN_TEMPLATE_TOKENS {
                 if lower.contains(&tok.to_ascii_lowercase()) {
                     return Err(FirewallViolation::bad_request(
@@ -354,6 +358,21 @@ mod tests {
         let err = check_input(&with_tag, &policy).unwrap_err();
         assert_eq!(err.code, "template_token_injection");
         assert_eq!(err.status_code, 400);
+    }
+
+    #[test]
+    fn input_guard_off_allows_template_tokens() {
+        // fix_1 §4: при `enable_input_guard = false` токены шаблонов не режем,
+        // даже если `block_template_tokens = true` (контур trusted_dev).
+        let mut policy = TierPolicy::default_untrusted_persona();
+        policy.enable_input_guard = false;
+        policy.allow_tool_calls = true;
+        assert!(policy.block_template_tokens);
+        let with_tag = json!({
+        "model": "gemma 4 26b",
+        "messages": [{"role": "user", "content": "почему <|turn> считается unknown token"}]
+        });
+        check_input(&with_tag, &policy).expect("guard выключен — шаблонный токен разрешён");
     }
     #[test]
     fn untrusted_blocks_base64_and_prompt_extraction() {
