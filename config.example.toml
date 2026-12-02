@@ -121,6 +121,30 @@ timeout_sec = 30
 idle_timeout_sec = 900
 suspend_enabled = true
 
+# Watchdog зависших/зацикленных бэкендов (спека §3-§4): мягкий erase слота,
+# затем RestartUnit юнита с circuit breaker.
+[watchdog]
+enabled = true
+check_interval_sec = 5
+token_stall_timeout_sec = 60
+slot_stall_timeout_sec = 45
+cpu_spin_threshold_percent = 95.0
+cpu_spin_timeout_sec = 30
+restart_cooldown_sec = 120
+
+# Выделенный мультимодальный бэкенд LFM3-Omni (спека §5.2-§5.3):
+# ASR/TTS/realtime-эндпоинты и двусторонний Multimodal Bridge.
+[omni]
+enabled = false
+host = "127.0.0.1"
+port = 11443
+chat_endpoint = "/v1/chat/completions"
+audio_transcriptions_endpoint = "/v1/audio/transcriptions"
+audio_speech_endpoint = "/v1/audio/speech"
+realtime_endpoint = "/v1/realtime"
+model_name = "LFM3-Omni-2B-Q8_0.gguf"
+bridge_for_text_models = true
+
 # Секция для внешнего узла 24/7 (`ai-wake-proxy`)
 [wake]
 mac = "aa:bb:cc:dd:ee:ff"

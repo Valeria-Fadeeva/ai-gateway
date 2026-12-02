@@ -20,6 +20,7 @@ path = [
     "deploy/ai-gateway.service",
     "deploy/ai-wake-proxy.service",
     "docs/AI_GATEWAY_UPGRADE_SPEC.md",
+    "docs/OPENAI_COMPAT_AND_WATCHDOG.md",
     "docs/PROMPT_FOR_QWEN_AI_GATEWAY.md",
     "docs/ai-gateway-ADDONS-SPEC.md",
     "packaging/00_make.sh",

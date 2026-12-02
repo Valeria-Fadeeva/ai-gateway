@@ -25,6 +25,12 @@ pub struct Config {
     pub power: PowerConfig,
     #[serde(default)]
     pub embeddings: EmbeddingsConfig,
+    /// Watchdog зависших/зацикленных бэкендов (`docs/OPENAI_COMPAT_AND_WATCHDOG.md` §4.2).
+    #[serde(default)]
+    pub watchdog: WatchdogConfig,
+    /// Omni-бэкенд модальностей и Multimodal Bridge (§5.2).
+    #[serde(default)]
+    pub omni: OmniConfig,
     /// Используется `ai-wake-proxy` на внешнем узле; разбирается здесь для валидации.
     #[serde(default)]
     pub wake: WakeConfig,
@@ -103,6 +109,12 @@ pub struct BackendConfig {
     pub models_endpoint: String,
     #[serde(default = "default_chat_endpoint")]
     pub chat_endpoint: String,
+    /// Нативный llama.cpp `/tokenize` — прокси `POST /v1/tokenize`.
+    #[serde(default = "default_tokenize_endpoint")]
+    pub tokenize_endpoint: String,
+    /// Нативный llama.cpp `/detokenize` — прокси `POST /v1/detokenize`.
+    #[serde(default = "default_detokenize_endpoint")]
+    pub detokenize_endpoint: String,
     /// systemd-юнит, чьё состояние опрашивает discovery.
     #[serde(default)]
     pub systemd_unit: Option<String>,
@@ -120,6 +132,14 @@ fn default_models_endpoint() -> String {
 
 fn default_chat_endpoint() -> String {
     "/v1/chat/completions".into()
+}
+
+fn default_tokenize_endpoint() -> String {
+    "/tokenize".into()
+}
+
+fn default_detokenize_endpoint() -> String {
+    "/detokenize".into()
 }
 
 fn default_probe_timeout_ms() -> u64 {
@@ -142,6 +162,24 @@ impl BackendConfig {
 
     pub fn chat_url(&self) -> String {
         format!("{}{}", self.base_url(), self.chat_endpoint)
+    }
+
+    pub fn tokenize_url(&self) -> String {
+        format!("{}{}", self.base_url(), self.tokenize_endpoint)
+    }
+
+    pub fn detokenize_url(&self) -> String {
+        format!("{}{}", self.base_url(), self.detokenize_endpoint)
+    }
+
+    /// llama.cpp управление слотами (фиксированный путь сервера, §4.1).
+    pub fn slots_url(&self) -> String {
+        format!("{}/slots", self.base_url())
+    }
+
+    /// llama.cpp `/props` — capabilities бэкенда (§5.1, таймаут 2 с по спеке).
+    pub fn props_url(&self) -> String {
+        format!("{}/props", self.base_url())
     }
 }
 
@@ -513,6 +551,153 @@ impl EmbeddingsConfig {
         format!("http://{}:{}{}", self.host, self.port, ep)
     }
 }
+
+/// Watchdog зависших/зацикленных LLM-бэкендов (`[watchdog]`, спека §3–§4).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WatchdogConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Период проверки состояния бэкендов.
+    #[serde(default = "default_wd_check_interval_sec")]
+    pub check_interval_sec: u64,
+    /// Пауза между SSE-чанками при активном запросе → token stall (§3.1.1).
+    #[serde(default = "default_wd_token_stall_sec")]
+    pub token_stall_timeout_sec: u64,
+    /// Слот с `is_processing: true` без прогресса токенов дольше этого срока (§3.1.2).
+    #[serde(default = "default_wd_slot_stall_sec")]
+    pub slot_stall_timeout_sec: u64,
+    /// Порог загрузки CPU процессом бэкенда, процентов ядра.
+    #[serde(default = "default_wd_cpu_spin_percent")]
+    pub cpu_spin_threshold_percent: f64,
+    /// Как долго спинlock держится, прежде чем эскалировать (§4.1.2).
+    #[serde(default = "default_wd_cpu_spin_timeout_sec")]
+    pub cpu_spin_timeout_sec: u64,
+    /// Circuit breaker: не перезапускать юнит чаще (§4.1).
+    #[serde(default = "default_wd_restart_cooldown_sec")]
+    pub restart_cooldown_sec: u64,
+}
+
+fn default_wd_check_interval_sec() -> u64 {
+    5
+}
+fn default_wd_token_stall_sec() -> u64 {
+    60
+}
+fn default_wd_slot_stall_sec() -> u64 {
+    45
+}
+fn default_wd_cpu_spin_percent() -> f64 {
+    95.0
+}
+fn default_wd_cpu_spin_timeout_sec() -> u64 {
+    30
+}
+fn default_wd_restart_cooldown_sec() -> u64 {
+    120
+}
+
+impl Default for WatchdogConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            check_interval_sec: default_wd_check_interval_sec(),
+            token_stall_timeout_sec: default_wd_token_stall_sec(),
+            slot_stall_timeout_sec: default_wd_slot_stall_sec(),
+            cpu_spin_threshold_percent: default_wd_cpu_spin_percent(),
+            cpu_spin_timeout_sec: default_wd_cpu_spin_timeout_sec(),
+            restart_cooldown_sec: default_wd_restart_cooldown_sec(),
+        }
+    }
+}
+
+/// Omni-бэкенд модальностей (`[omni]`, спека §5.2): ASR/TTS/realtime и
+/// двусторонний Multimodal Bridge для текстовых моделей.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OmniConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_omni_host")]
+    pub host: String,
+    #[serde(default = "default_omni_port")]
+    pub port: u16,
+    #[serde(default = "default_chat_endpoint")]
+    pub chat_endpoint: String,
+    #[serde(default = "default_omni_asr_endpoint")]
+    pub audio_transcriptions_endpoint: String,
+    #[serde(default = "default_omni_tts_endpoint")]
+    pub audio_speech_endpoint: String,
+    #[serde(default = "default_omni_realtime_endpoint")]
+    pub realtime_endpoint: String,
+    /// Модель omni, подставляется в extract/ASR/TTS-вызовы.
+    #[serde(default = "default_omni_model")]
+    pub model_name: String,
+    /// Подменять медиа-вложения текстовым описанием для моделей без vision/audio.
+    #[serde(default = "default_true")]
+    pub bridge_for_text_models: bool,
+}
+
+fn default_omni_host() -> String {
+    "127.0.0.1".into()
+}
+fn default_omni_port() -> u16 {
+    11443
+}
+fn default_omni_asr_endpoint() -> String {
+    "/v1/audio/transcriptions".into()
+}
+fn default_omni_tts_endpoint() -> String {
+    "/v1/audio/speech".into()
+}
+fn default_omni_realtime_endpoint() -> String {
+    "/v1/realtime".into()
+}
+fn default_omni_model() -> String {
+    "LFM3-Omni-2B-Q8_0.gguf".into()
+}
+
+impl Default for OmniConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            host: default_omni_host(),
+            port: default_omni_port(),
+            chat_endpoint: default_chat_endpoint(),
+            audio_transcriptions_endpoint: default_omni_asr_endpoint(),
+            audio_speech_endpoint: default_omni_tts_endpoint(),
+            realtime_endpoint: default_omni_realtime_endpoint(),
+            model_name: default_omni_model(),
+            bridge_for_text_models: true,
+        }
+    }
+}
+
+impl OmniConfig {
+    fn join(&self, endpoint: &str) -> String {
+        let ep = if endpoint.starts_with('/') {
+            endpoint
+        } else {
+            "/"
+        };
+        format!("http://{}:{}{}", self.host, self.port, ep)
+    }
+
+    pub fn chat_url(&self) -> String {
+        self.join(&self.chat_endpoint)
+    }
+    pub fn transcriptions_url(&self) -> String {
+        self.join(&self.audio_transcriptions_endpoint)
+    }
+    pub fn speech_url(&self) -> String {
+        self.join(&self.audio_speech_endpoint)
+    }
+    /// WS-URL realtime-моста (`ws://` вместо `http://`).
+    pub fn realtime_ws_url(&self) -> String {
+        self.join(&self.realtime_endpoint)
+            .replacen("http://", "ws://", 1)
+    }
+}
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WakeConfig {
@@ -680,6 +865,41 @@ impl Config {
                     .into(),
             );
         }
+        if self.watchdog.enabled {
+            if self.watchdog.check_interval_sec == 0 {
+                return Err("watchdog.check_interval_sec равен нулю".into());
+            }
+            if self.watchdog.token_stall_timeout_sec == 0
+                || self.watchdog.slot_stall_timeout_sec == 0
+                || self.watchdog.cpu_spin_timeout_sec == 0
+            {
+                return Err("watchdog: таймауты stall/spin должны быть больше нуля".into());
+            }
+            if self.watchdog.restart_cooldown_sec == 0 {
+                return Err("watchdog.restart_cooldown_sec равен нулю".into());
+            }
+            if !(0.0..=100.0).contains(&self.watchdog.cpu_spin_threshold_percent) {
+                return Err("watchdog.cpu_spin_threshold_percent вне диапазона 0..=100".into());
+            }
+        }
+        if self.omni.enabled {
+            if self.omni.port == 0 {
+                return Err("omni.port равен нулю".into());
+            }
+            for (field, ep) in [
+                ("chat_endpoint", &self.omni.chat_endpoint),
+                (
+                    "audio_transcriptions_endpoint",
+                    &self.omni.audio_transcriptions_endpoint,
+                ),
+                ("audio_speech_endpoint", &self.omni.audio_speech_endpoint),
+                ("realtime_endpoint", &self.omni.realtime_endpoint),
+            ] {
+                if !ep.starts_with('/') {
+                    return Err(format!("omni.{field} должен начинаться с '/'"));
+                }
+            }
+        }
         if !self.wake.mac.is_empty() {
             parse_mac(&self.wake.mac)?;
         }
@@ -846,5 +1066,79 @@ trust_tier = "untrusted_persona"
         assert!(
             policy.is_model_allowed("gemma 4 26b", Some("WaifuGemma4-26b-a4b-v1.i1-Q4_K_M.gguf"))
         );
+    }
+
+    const BASE: &str = "[gateway]\nhost = \"127.0.0.1\"\nport = 11440\n[[backends]]\nname = \"big\"\nhost = \"127.0.0.1\"\nport = 11441\nsystemd_unit = \"llama-server.service\"\n";
+
+    #[test]
+    fn watchdog_omni_defaults_applied() {
+        let cfg: Config = toml::from_str(BASE).unwrap();
+        assert!(cfg.watchdog.enabled);
+        assert_eq!(cfg.watchdog.check_interval_sec, 5);
+        assert_eq!(cfg.watchdog.token_stall_timeout_sec, 60);
+        assert_eq!(cfg.watchdog.slot_stall_timeout_sec, 45);
+        assert!((cfg.watchdog.cpu_spin_threshold_percent - 95.0).abs() < f64::EPSILON);
+        assert_eq!(cfg.watchdog.cpu_spin_timeout_sec, 30);
+        assert_eq!(cfg.watchdog.restart_cooldown_sec, 120);
+        // Omni выключен по умолчанию, но с дефолтным профилем.
+        assert!(!cfg.omni.enabled);
+        assert_eq!(cfg.omni.port, 11443);
+        assert!(cfg.omni.bridge_for_text_models);
+        assert_eq!(
+            cfg.omni.transcriptions_url(),
+            "http://127.0.0.1:11443/v1/audio/transcriptions"
+        );
+        assert_eq!(
+            cfg.omni.realtime_ws_url(),
+            "ws://127.0.0.1:11443/v1/realtime"
+        );
+    }
+
+    #[test]
+    fn watchdog_and_omni_sections_parse_and_validate() {
+        let extra = "
+[watchdog]
+enabled = true
+check_interval_sec = 2
+token_stall_timeout_sec = 30
+cpu_spin_threshold_percent = 99.0
+cpu_spin_timeout_sec = 15
+restart_cooldown_sec = 60
+
+[omni]
+enabled = true
+port = 11443
+model_name = \"Omni-2B.gguf\"
+";
+        let cfg: Config = toml::from_str(&format!("{BASE}{extra}")).unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.watchdog.token_stall_timeout_sec, 30);
+        assert!(cfg.omni.enabled);
+        assert_eq!(cfg.omni.model_name, "Omni-2B.gguf");
+
+        // Деградации ловятся валидацией.
+        let bad: Config =
+            toml::from_str(&format!("{BASE}\n[watchdog]\ncheck_interval_sec = 0\n")).unwrap();
+        assert!(bad.validate().is_err());
+        let bad: Config = toml::from_str(&format!(
+            "{BASE}\n[watchdog]\ncpu_spin_threshold_percent = 150.0\n"
+        ))
+        .unwrap();
+        assert!(bad.validate().is_err());
+        let bad: Config = toml::from_str(&format!(
+            "{BASE}\n[omni]\nenabled = true\nchat_endpoint = \"no-slash\"\n"
+        ))
+        .unwrap();
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn backend_tokenize_detokenize_urls() {
+        let cfg: Config = toml::from_str(BASE).unwrap();
+        let b = &cfg.backends[0];
+        assert_eq!(b.tokenize_url(), "http://127.0.0.1:11441/tokenize");
+        assert_eq!(b.detokenize_url(), "http://127.0.0.1:11441/detokenize");
+        assert_eq!(b.slots_url(), "http://127.0.0.1:11441/slots");
+        assert_eq!(b.props_url(), "http://127.0.0.1:11441/props");
     }
 }

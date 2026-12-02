@@ -70,15 +70,39 @@ pub struct TrajectoryRow {
     pub user_feedback: Option<i64>,
 }
 
+/// Событие инфраструктуры шлюза (`gateway_events`): срабатывания watchdog,
+/// перезапуски бэкендов и т. п. — для `/v1/usage` и постмортем-анализа.
+#[derive(Debug, Clone)]
+pub struct EventRow {
+    pub timestamp: String,
+    /// `BackendRestarted`, `SlotErase`, `TokenStall`, `HealthFail`, ...
+    pub kind: String,
+    pub port: Option<u16>,
+    pub unit: Option<String>,
+    pub detail: Option<String>,
+}
+
+/// Агрегаты `inference_metrics` за последние 24 часа (`/v1/usage.totals_24h`).
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct Totals24h {
+    pub requests: u64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub avg_decode_tps: Option<f64>,
+}
+
 enum TelemetryMsg {
     Metric(MetricRow),
     Trajectory(TrajectoryRow),
+    Event(EventRow),
 }
 
-/// Отправитель в фоновый воркер записи (клон дёшев, не блокирует инференс).
+/// Отправитель в фоновый воркер записи (клон дёшев, не блокирует инференс)
+/// + пул для лёгких read-запросов (`/v1/usage`).
 #[derive(Debug, Clone)]
 pub struct TelemetryHandle {
     tx: mpsc::UnboundedSender<TelemetryMsg>,
+    pool: SqlitePool,
 }
 
 impl TelemetryHandle {
@@ -88,6 +112,38 @@ impl TelemetryHandle {
 
     pub fn trajectory(&self, row: TrajectoryRow) {
         let _res = self.tx.send(TelemetryMsg::Trajectory(row));
+    }
+
+    /// Асинхронная запись события инфраструктуры (через тот же воркер).
+    pub fn event(&self, row: EventRow) {
+        let _res = self.tx.send(TelemetryMsg::Event(row));
+    }
+
+    /// Суммарные токены/запросы/скорость за последние 24 часа.
+    pub async fn totals_24h(&self) -> Result<Totals24h, String> {
+        let cutoff = (chrono::Utc::now() - chrono::Duration::hours(24))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let row: Option<(i64, i64, i64, Option<f64>)> = sqlx::query_as(
+            "SELECT COUNT(*), \
+             COALESCE(SUM(prompt_tokens), 0), \
+             COALESCE(SUM(completion_tokens), 0), \
+             AVG(decode_tps) \
+             FROM inference_metrics WHERE timestamp >= ?1",
+        )
+        .bind(&cutoff)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| format!("totals_24h: {e}"))?;
+        let totals = match row {
+            Some((requests, prompt_tokens, completion_tokens, avg_decode_tps)) => Totals24h {
+                requests: requests.max(0) as u64,
+                prompt_tokens: prompt_tokens.max(0) as u64,
+                completion_tokens: completion_tokens.max(0) as u64,
+                avg_decode_tps,
+            },
+            None => Totals24h::default(),
+        };
+        Ok(totals)
     }
 }
 
@@ -124,6 +180,15 @@ CREATE TABLE IF NOT EXISTS dialog_trajectories (
 );
 CREATE INDEX IF NOT EXISTS idx_traj_session ON dialog_trajectories (session_id);
 CREATE INDEX IF NOT EXISTS idx_traj_trust ON dialog_trajectories (trust_tier, is_clean);
+CREATE TABLE IF NOT EXISTS gateway_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    port INTEGER,
+    unit TEXT,
+    detail TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_events_ts ON gateway_events (timestamp);
 ";
 
 async fn ensure_column(
@@ -184,6 +249,7 @@ pub async fn spawn(db_path: &Path) -> Result<TelemetryHandle, String> {
     .await?;
 
     let (tx, mut rx) = mpsc::unbounded_channel::<TelemetryMsg>();
+    let read_pool = pool.clone();
     tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
             let res = match msg {
@@ -229,13 +295,29 @@ pub async fn spawn(db_path: &Path) -> Result<TelemetryHandle, String> {
                     .execute(&pool)
                     .await
                 }
+                TelemetryMsg::Event(ev) => {
+                    sqlx::query(
+                        "INSERT INTO gateway_events (timestamp, kind, port, unit, detail) \
+                         VALUES (?1,?2,?3,?4,?5)",
+                    )
+                    .bind(&ev.timestamp)
+                    .bind(&ev.kind)
+                    .bind(ev.port.map(i64::from))
+                    .bind(&ev.unit)
+                    .bind(&ev.detail)
+                    .execute(&pool)
+                    .await
+                }
             };
             if let Err(e) = res {
                 tracing::warn!("telemetry: ошибка записи: {e}");
             }
         }
     });
-    Ok(TelemetryHandle { tx })
+    Ok(TelemetryHandle {
+        tx,
+        pool: read_pool,
+    })
 }
 
 type ExportRow = (
@@ -328,4 +410,55 @@ pub async fn export_jsonl(
     }
     file.flush().map_err(|e| format!("flush JSONL: {e}"))?;
     Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn totals_24h_and_events_roundtrip() {
+        let path =
+            std::env::temp_dir().join(format!("aigw-telemetry-test-{}.db", uuid::Uuid::new_v4()));
+        let handle = spawn(&path).await.unwrap();
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        handle.metric(MetricRow {
+            timestamp: now.clone(),
+            client_ip: "127.0.0.1".into(),
+            client_type: "host_pid".into(),
+            client_name: None,
+            trust_tier: "trusted_dev".into(),
+            requested_model: "auto".into(),
+            resolved_model: Some("m".into()),
+            backend_port: Some(11441),
+            prompt_tokens: Some(100),
+            completion_tokens: Some(50),
+            ttft_ms: Some(10),
+            prefill_tps: Some(1000.0),
+            decode_tps: Some(40.0),
+            status: MetricStatus::Ok,
+        });
+        handle.event(EventRow {
+            timestamp: now,
+            kind: "BackendRestarted".into(),
+            port: Some(11441),
+            unit: Some("llama-server.service".into()),
+            detail: None,
+        });
+        // Воркер записи асинхронный: ждём, пока строка появится в БД.
+        let mut totals = Totals24h::default();
+        for _ in 0..100 {
+            totals = handle.totals_24h().await.unwrap();
+            if totals.requests > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(totals.requests, 1);
+        assert_eq!(totals.prompt_tokens, 100);
+        assert_eq!(totals.completion_tokens, 50);
+        assert!(totals.avg_decode_tps.is_some());
+        drop(handle);
+        let _res = std::fs::remove_file(&path);
+    }
 }

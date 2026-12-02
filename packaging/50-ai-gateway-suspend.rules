@@ -1,9 +1,17 @@
 // Разрешить сервису ai-gateway переводить хост в режим сна (Suspend)
-// при отсутствии активных запросов и интерактивных сессий.
+// при отсутствии активных запросов и интерактивных сессий, а также
+// перезапускать systemd-юниты бэкендов (RestartUnit, спека §4.3).
 polkit.addRule(function(action, subject) {
-    if ((action.id == "org.freedesktop.login1.suspend" ||
-         action.id == "org.freedesktop.login1.suspend-multiple-sessions") &&
-        subject.user == "ai-gateway") {
+    if (subject.user != "ai-gateway") {
+        return polkit.Result.NOT_HANDLED;
+    }
+    if (action.id == "org.freedesktop.login1.suspend" ||
+        action.id == "org.freedesktop.login1.suspend-multiple-sessions") {
+        return polkit.Result.YES;
+    }
+    if (action.id == "org.freedesktop.systemd1.manage-units" &&
+        (action.lookup("unit") == "llama-server.service" ||
+         action.lookup("unit") == "llama-small.service")) {
         return polkit.Result.YES;
     }
 });

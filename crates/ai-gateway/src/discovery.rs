@@ -57,13 +57,37 @@ async fn unit_active_cli(unit: &str) -> bool {
 /// Виртуальная модель единой точки входа.
 pub const VIRTUAL_MODEL_AUTO: &str = "auto";
 
-/// Объект модели в ответе `GET /v1/models` (OpenAI-совместимый).
+/// Объект модели в ответе `GET /v1/models` (OpenAI-совместимый;
+/// `capabilities` — из llama.cpp `/props`, см. спеку §5.1).
 #[derive(Debug, Clone, Serialize)]
 pub struct ModelEntry {
     pub id: String,
     pub object: &'static str,
     pub created: u64,
     pub owned_by: String,
+    /// `{"vision": bool, "audio": bool, "tools": bool}` либо `null`, если
+    /// `/props` недоступен (старый llama.cpp без эндпоинта).
+    pub capabilities: Option<serde_json::Value>,
+}
+
+/// `GET /props` llama.cpp → компактный набор capabilities (спека §5.1).
+pub fn capabilities_from_props(props: &serde_json::Value) -> serde_json::Value {
+    let vision = props
+        .get("modalities")
+        .and_then(|m| m.get("vision"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let audio = props
+        .get("modalities")
+        .and_then(|m| m.get("audio"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    // use_tools: непустой массив режимов (`["none","auto","required"]`) = tools есть.
+    let tools = props
+        .get("use_tools")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|modes| !modes.is_empty());
+    serde_json::json!({ "vision": vision, "audio": audio, "tools": tools })
 }
 
 #[derive(Debug, Deserialize)]
@@ -85,8 +109,13 @@ pub struct BackendState {
     pub unit_active: bool,
     /// `/health` отвечает 2xx.
     pub healthy: bool,
+    /// Подряд идущие провалы `/health` (сброс при успехе) — питает watchdog,
+    /// порог 3 по спеке §3.1.3.
+    pub health_failures: u32,
     /// Модели, полученные с `/v1/models` (пусто → используется `models_hint`).
     pub models: Vec<String>,
+    /// Сырой JSON `GET /props` либо `None` (эндпоинт недоступен).
+    pub props: Option<serde_json::Value>,
 }
 
 /// Агрегатор состояния всех бэкендов (общий через `Arc<Mutex<..>>`).
@@ -110,7 +139,9 @@ impl ServiceDiscovery {
                     config,
                     unit_active: false,
                     healthy: false,
+                    health_failures: 0,
                     models: Vec::new(),
+                    props: None,
                 })
                 .collect(),
             http: reqwest::Client::new(),
@@ -182,6 +213,11 @@ impl ServiceDiscovery {
                 Ok(Ok(r)) => r.status().is_success(),
                 _ => false,
             };
+            if healthy {
+                backend.health_failures = 0;
+            } else {
+                backend.health_failures += 1;
+            }
             backend.healthy = healthy;
             if healthy {
                 backend.models = match tokio::time::timeout(
@@ -196,8 +232,21 @@ impl ServiceDiscovery {
                     },
                     _ => Vec::new(),
                 };
+                // /props с таймаутом 2 с по спеке §5.1; недоступен → None.
+                backend.props = match tokio::time::timeout(
+                    Duration::from_secs(2),
+                    self.http.get(backend.config.props_url()).send(),
+                )
+                .await
+                {
+                    Ok(Ok(r)) if r.status().is_success() => {
+                        r.json::<serde_json::Value>().await.ok()
+                    }
+                    _ => None,
+                };
             } else {
                 backend.models.clear();
+                backend.props = None;
             }
         }
     }
@@ -239,6 +288,7 @@ impl ServiceDiscovery {
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
         for backend in self.live_backends() {
+            let capabilities = backend.props.as_ref().map(capabilities_from_props);
             for id in self.effective_models(backend) {
                 if seen.insert(id.clone()) {
                     out.push(ModelEntry {
@@ -246,6 +296,7 @@ impl ServiceDiscovery {
                         object: "model",
                         created: 0,
                         owned_by: backend.config.name.clone(),
+                        capabilities: capabilities.clone(),
                     });
                 }
             }
@@ -256,6 +307,9 @@ impl ServiceDiscovery {
                 object: "model",
                 created: 0,
                 owned_by: "ai-gateway".into(),
+                capabilities: Some(serde_json::json!({
+                    "vision": true, "audio": true, "tools": true
+                })),
             });
         }
         out
@@ -265,6 +319,27 @@ impl ServiceDiscovery {
 #[cfg(test)]
 mod live {
     use super::*;
+
+    #[test]
+    fn props_map_to_capabilities() {
+        let full = serde_json::json!({
+            "modalities": {"vision": true, "audio": false},
+            "use_tools": ["none", "auto", "required"]
+        });
+        let caps = capabilities_from_props(&full);
+        assert_eq!(caps["vision"], true);
+        assert_eq!(caps["audio"], false);
+        assert_eq!(caps["tools"], true);
+        // llama.cpp без /props-полей → всё false, поля присутствуют.
+        let caps = capabilities_from_props(&serde_json::json!({"chat_template": "chatml"}));
+        assert_eq!(
+            caps,
+            serde_json::json!({"vision": false, "audio": false, "tools": false})
+        );
+        // Пустой use_tools = tools нет.
+        let caps = capabilities_from_props(&serde_json::json!({"use_tools": []}));
+        assert_eq!(caps["tools"], false);
+    }
 
     /// Живая сверка D-Bus и CLI путей на юните, активном в любой systemd-системе.
     #[tokio::test]

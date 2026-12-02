@@ -8,6 +8,7 @@
 //! двусторонний AI-файрвол, stream guard, телеметрия, idle power.
 
 pub mod audit;
+pub mod compat;
 pub mod config;
 pub mod discovery;
 pub mod firewall;
@@ -17,3 +18,4 @@ pub mod router;
 pub mod sse;
 pub mod stream_guard;
 pub mod telemetry;
+pub mod watchdog;
